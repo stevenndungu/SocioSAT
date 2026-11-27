@@ -1,0 +1,890 @@
+---
+title: "Data Preparation - Transfer Learning"
+title-block-banner: true
+format: html
+editor: visual
+date: 2025-10-05
+author: Steven et al.
+date-format: long
+html:
+    page-layout: full
+    table-of-contents: true
+execute: 
+  warning: false
+  message: false
+  echo: false
+  code-overflow: wrap
+  code-fold: true
+---
+
+:::: screen-page
+```{python}
+#%reset -f
+#| echo: false
+
+import os
+# set current working directory:
+os.chdir('your/project/directory')  # Update this path to your project directory
+from utils import *
+import numpy as np
+import re
+import seaborn as sns
+import matplotlib.pyplot as plt
+from pathlib import Path
+import matplotlib.patches as mpatches
+from matplotlib.colors import ListedColormap
+import matplotlib.image as mpimg
+# import os
+# import pandas as pd
+# import numpy as np
+# import matplotlib.pyplot as plt
+# import seaborn as sns
+
+# UNHCR color palette
+# Primary UNHCR blue and complementary colors for categorical data
+unhcr_colors = {
+    'split1': '#0072BC',  # UNHCR Blue
+    'split2': '#00B398',  # UNHCR Teal
+    'split3': '#EF4A60',  # UNHCR Red
+    'split4': '#FAB816',  # UNHCR Yellow
+    'split5': '#8B4789',  # Purple
+    'split6': '#666666',  # Gray
+}
+
+def plot_regression_plots(df_valid: pd.DataFrame, df_test: pd.DataFrame):
+    """Generates and saves a side-by-side regression plot for validation and test sets."""
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6), sharex=True, sharey=True)
+    
+    sns.set_theme(style="white")
+
+    # Validation Plot
+    sns.regplot(x='ground_truth', y='predictions', data=df_valid,
+                line_kws={'color': 'red', 'lw': 2}, ax=axes[0])
+    axes[0].set_title('Validation Set Performance', fontsize=14, fontweight='bold')
+    axes[0].set_xlabel('Ground Truth', fontsize=12)
+    axes[0].set_ylabel('Predicted', fontsize=12)
+
+
+    # Test Plot
+    sns.regplot(x='ground_truth', y='predictions', data=df_test,
+                line_kws={'color': 'red', 'lw': 2}, ax=axes[1])
+    axes[1].set_title('Test Set Performance', fontsize=14, fontweight='bold')
+    axes[1].set_xlabel('Ground Truth', fontsize=12)
+    axes[1].set_ylabel('') 
+
+    # --- Add diagonal y=x line to both plots ---
+
+    # 1. Determine the global min and max across all data
+    # (Combine relevant columns from both dataframes)
+    combined_data = pd.concat([
+        df_valid[['ground_truth', 'predictions']],
+        df_test[['ground_truth', 'predictions']]
+    ])
+    
+    min_val = np.min(combined_data.values)
+    max_val = np.max(combined_data.values)
+    
+    # 2. Plot the y=x line on both axes
+    for ax in axes:
+        ax.plot([min_val, max_val], [min_val, max_val], 
+                color='black', linestyle='--', linewidth=1.2, label='Ideal (y=x line)')
+        ax.legend() # Add legend to show the line's label
+
+    plt.tight_layout() # Adjusts plot to prevent overlap
+    plt.show()
+
+
+
+def separate_runs(run_list):
+    
+    run_number = []
+    run_number_2 = []
+
+    for r in run_list:
+        if re.fullmatch(r'run_\d{3}_2', r):   # pattern: run_###_2
+            run_number_2.append(r)
+        elif re.fullmatch(r'run_\d{3}', r):   # pattern: run_###
+            run_number.append(r)
+
+    return {"run_number": run_number, "run_number_2": run_number_2}
+
+
+
+```
+
+## Data Augmentation strategy
+
+Typically, data augmentation techniques generate training samples that preserve geophysical meaning while enhancing model invariance to factors such as cloud cover, illumination variability, and seasonal shifts. Common approaches include cropping, rotation, flipping, mask-aware erasing, brightness adjustments, and noise injection.
+
+In addition to these conventional methods, given the high population density of refugees and host communities around the camps, we implement a grid-based sampling strategy designed to balance sample quantity with spatial heterogeneity. This approach involves capturing multiple spatial snapshots of densely populated areas to enrich the grid-level training data.
+
+We use the following systematic procedure to provide an opportunity to maximize the number of snapshots we can obtain from a single grid:
+
+1.  On a grid area covering approximately 45.65 $\text{km}^2$ (6.72 $\times$ 6.72), we subdivide it into $n$ equal subgrids; for illustration purposes, say $n=2$.
+2.  On the created subgrids, identify the centroids of each subgrid.
+3.  Then, using the centroids as the center, generate grids of size 6.72 km $\times$ 6.72 km.
+
+\![Densely populated area around a refugee camp\]
+
+![Generating additional snapshots of the area](grid_augmentation_gif.gif){#fig-subgrid}
+
+```         
+```
+
+```{python}
+
+#%%
+#########################################################################################
+###  South Sudan - localised index
+#########################################################################################
+BASE_DATA_PATH = Path('../data/')
+
+# Load data
+gdf_aoi = load_aoi(BASE_DATA_PATH / 'SSD_dissolved/SSD_dissolved.shp')
+fds_gps = load_vector_data(BASE_DATA_PATH / 'fds_gps/fds_gps.shp', gdf_aoi, ['geometry'])
+rms_gps = load_vector_data(BASE_DATA_PATH / 'rms_gps/rms_gps.shp', gdf_aoi, ['geometry'])
+grids = load_vector_data(
+    BASE_DATA_PATH / 'filtered_grids_rms_and_fds/filtered_grids_rms_and_fds.shp',
+    gdf_aoi,
+    ['id', 'geometry']
+)
+
+# Filter and merge grids
+combined_fds_rms_dt = pd.merge(
+    filter_grids_containing_points(grids, fds_gps, gdf_aoi),
+    filter_grids_containing_points(grids, rms_gps, gdf_aoi),
+    on=['id', 'geometry'],
+    how='outer'
+)
+
+# Add centroid coordinates
+centroids = combined_fds_rms_dt.geometry.centroid
+combined_fds_rms_dt = combined_fds_rms_dt.assign(
+    centroid_lon=centroids.x,
+    centroid_lat=centroids.y
+)[['id', 'geometry', 'centroid_lon', 'centroid_lat']].rename(columns={'id': 'grid_id'})
+
+# Export
+output_dir = Path('filtered_grids_rms_and_fds')
+output_dir.mkdir(exist_ok=True)
+combined_fds_rms_dt.to_csv(output_dir / 'filtered_grids_rms_and_fds.csv', index=False)
+combined_fds_rms_dt.to_file(output_dir / 'filtered_grids_rms_and_fds.shp')
+
+# Merge with the observation points.
+# Load observation points and create GeoDataFrame
+rms_fds_obs = (
+    pd.read_csv(BASE_DATA_PATH / 'fds_rms_wealth_index_with_complete.csv')
+    .pipe(lambda df: gpd.GeoDataFrame(
+        df, 
+        geometry=gpd.points_from_xy(df.lon, df.lat), 
+        crs="EPSG:4326"
+    ))
+)
+
+# Spatial join with grids
+rms_fds_obs_in_grids = gpd.sjoin(
+    rms_fds_obs, 
+    combined_fds_rms_dt, 
+    how='left', 
+    predicate='contains'
+)
+
+# Export results
+output_dir = Path(BASE_DATA_PATH / 'fds_rms_wealth_index_with_complete')
+output_dir.mkdir(exist_ok=True)
+rms_fds_obs_in_grids.to_csv(output_dir / 'fds_rms_wealth_index_with_complete.csv', index=False)
+rms_fds_obs_in_grids.to_file(output_dir / 'fds_rms_wealth_index_with_complete.shp')
+
+```
+
+```{python}
+
+# Splitting the data
+# SSD admin level 3 boundaries
+gdf = gpd.read_file(BASE_DATA_PATH /'SSD_level3_gadm/SSD_level3_gadm.shp').reset_index()
+gdf_level3 = gdf[['index' ,'NAME_3', 'geometry']]
+gdf_level3.columns = ['id_level3' ,'NAME_3', 'geometry']
+
+
+```
+
+5 fold cross-validation
+
+| **Folder** | **Administrative Region(s)**                               |
+|------------|------------------------------------------------------------|
+| A          | Mabein, Oeiryal, Gogiryal, Mareidi, Tombura, Juba          |
+| B          | Unknown_1, Bybor, Bor, Fenjak, Malakal, Rank, Teite, Aweil |
+| C          | Warab, Odeth, Yei, Malut, Bashola, Yambio, ElLeiri         |
+| D          | Bentiu, Ezura, Baleit, Kodok, Rurali, Wanjak, Wau, Tombura |
+
+```{python}
+
+#test
+
+df = gpd.sjoin(rms_fds_obs, gdf_level3, how='left', predicate='intersects')
+
+
+
+folder_A = ['Mabein','Oeiryal','Gogiryal','Mareidi','Juba']
+folder_B = ['Unknown_1','Bybor','Bor','Fenjak','Malakal','Rank','Teite','Aweil']
+folder_C = ['Warab','Odeth','Yei','Malut','Bashola','Yambio','ElLeiri']
+folder_D = ['Bentiu','Ezura','Baleit','Kodok','Rurali','Wanjak','Wau','Tombura']
+folder_E = ['']
+
+# ###camps
+# Load and filter refugee camps
+gdf_camps = gpd.read_file(BASE_DATA_PATH / 'unhcr_refugee_camps_shapefile/unhcr_refugee_camps.shp')
+gdf_camps = gdf_camps[['name', 'geometry']]
+#gdf_camps = gdf_camps.reset_index(drop=True)
+# if gdf.crs != gdf_camps.crs:
+#     gdf_camps = gdf_camps.to_crs(gdf.crs)
+# camps_within_ssd = gpd.sjoin(gdf_camps, gdf, how='left', predicate='contains')[['name', 'geometry']]
+
+
+# Test
+# yei  & Malut ==> folder c; Tombura ==> folder a; Bybor ==>b;  
+#['Yei', 'Tombura', 'Bybor', 'Malut' ]
+# Create sub–dataframes 
+df_A = df[df['NAME_3'].isin(folder_A)].copy()
+# group asylum seekers and refugees together
+# refugee communities live among the host community members not in camps.
+# ssd_refugee_returnees_in_folder_A = df.query("pop_groups == 'Refugee returnees'")
+
+# test = (
+#     gpd.sjoin(ssd_refugee_returnees_in_folder_A[['geometry']], gdf_camps, how='inner', predicate='contains')
+#    )
+
+# output_dir_grid = Path(f'ssd_refugee_returnees_in_folder_A')
+# output_dir_grid.mkdir(exist_ok=True)
+
+# ssd_refugee_returnees_in_folder_A.to_file(output_dir_grid / 'ssd_refugee_returnees_in_folder_A.shp')
+
+df_A = df_A.drop(columns='index_right')
+# df_A = (
+#     gpd.sjoin(df_A,camps_within_ssd, how='inner', predicate='contains')
+#    )
+
+
+df_B = df[df['NAME_3'].isin(folder_B)].copy()
+df_B = df_B.drop(columns='index_right')
+# df_B = (
+#     gpd.sjoin(df_B,camps_within_ssd, how='inner', predicate='contains')
+#    )
+
+df_C = df[df['NAME_3'].isin(folder_C)].copy()
+df_C = df_C.drop(columns='index_right')
+# df_C = (
+#     gpd.sjoin(df_C,camps_within_ssd, how='inner', predicate='contains')
+#    )
+
+df_D = df[df['NAME_3'].isin(folder_D)].copy()
+df_D = df_D.drop(columns='index_right')
+
+# df_D = (
+#     gpd.sjoin(df_D,camps_within_ssd, how='inner', predicate='contains')
+#    )
+
+
+# df_E = df[df['NAME_3'].isin(folder_E)].copy()
+# df_E = df_E.drop(columns='index_right')
+# df_E = (
+#     gpd.sjoin(df_E,camps_within_ssd, how='inner', predicate='contains')
+#    )
+
+
+all_folders = folder_A + folder_B + folder_C + folder_D #+ folder_E
+
+# Select rows where NAME_3 is NOT in any folder
+df_rest = df[~df['NAME_3'].isin(all_folders)].copy()
+df_rest = df_rest.drop(columns='index_right')
+
+
+
+
+df_all = df[df['NAME_3'].isin(all_folders)].copy()
+df_all = df_all[['NAME_3','geometry']]
+df_all['split'] = np.where(df_all['NAME_3'].isin(folder_A), 'A',
+                               np.where(df_all['NAME_3'].isin(folder_B), 'B',
+                                    np.where(df_all['NAME_3'].isin(folder_C), 'C',
+                                        np.where(df_all['NAME_3'].isin(folder_D), 'D', 'E'))))
+
+ssd_aoi_grids = combined_fds_rms_dt[['grid_id', 'geometry']]
+num_grids = 5
+orig_ssd_aoi_grids_A = (
+    gpd.sjoin(ssd_aoi_grids, df_A, how='inner', predicate='contains')
+   )
+orig_ssd_aoi_grids_B = (
+    gpd.sjoin(ssd_aoi_grids, df_B, how='inner', predicate='contains')
+   ) 
+orig_ssd_aoi_grids_C = (
+    gpd.sjoin(ssd_aoi_grids, df_C, how='inner', predicate='contains')
+   )
+orig_ssd_aoi_grids_D = (
+    gpd.sjoin(ssd_aoi_grids, df_D, how='inner', predicate='contains')
+   ) 
+# orig_ssd_aoi_grids_E = (
+#     gpd.sjoin(ssd_aoi_grids, df_E, how='inner', predicate='contains')
+#    ) 
+
+# res_table = crosstab_with_percentages(
+#     fine_tune_train_data,
+#     row_col='pop_groups',
+#     col_col='split',
+#     col_order=['train', 'valid', 'test'],
+#     include_total=True
+# )
+
+# res_table
+
+# df = pd.DataFrame(ct).reset_index()
+# df = dt.iloc[:-1].reset_index(drop=True)
+# df.columns.name = None
+# df = dt[['NAME_3', 'IDPs', 'Refugee returnees', 'host community member', 'refugee', 'All']]
+# df
+```
+
+```{python}
+#| layout-ncol: 2
+gdf_merged = df_all.copy()
+#gdf_merged = gpd.sjoin(gdf, gdf_merged, how='left', predicate='contains')
+
+# Get unique split categories
+splits = gdf_merged['split'].unique()
+splits = [s for s in splits if pd.notna(s)]  # Remove NaN values
+
+# Create color mapping
+color_map = {}
+for i, split_val in enumerate(sorted(splits)):
+    color_key = f'split{(i % 6) + 1}'
+    color_map[split_val] = unhcr_colors[color_key]
+
+# Create figure with professional styling
+fig, ax = plt.subplots(1, 1, figsize=(16, 12), dpi=300)
+fig.patch.set_facecolor('white')
+
+# Plot the base map (all boundaries)
+gdf.boundary.plot(ax=ax, linewidth=0.5, edgecolor='#333333', alpha=0.3)
+
+# Plot each category with its color
+for split_val, color in color_map.items():
+    gdf_split = gdf_merged[gdf_merged['split'] == split_val]
+    gdf_split.plot(ax=ax, color=color, edgecolor='white', linewidth=0.8, alpha=0.85)
+
+# Add regions with no data in light gray
+no_data = gdf_merged[gdf_merged['split'].isna()]
+if len(no_data) > 0:
+    no_data.plot(ax=ax, color='#E8E8E8', edgecolor='white', linewidth=0.8, alpha=0.5)
+
+# Create legend
+legend_elements = []
+for split_val in sorted(splits):
+    legend_elements.append(
+        mpatches.Patch(facecolor=color_map[split_val], edgecolor='white', 
+                      label=str(split_val), linewidth=0.8)
+    )
+
+# Add no data to legend if exists
+if len(no_data) > 0:
+    legend_elements.append(
+        mpatches.Patch(facecolor='#E8E8E8', edgecolor='white', 
+                      label='No Data', linewidth=0.8, alpha=0.5)
+    )
+
+# Style the legend
+legend = ax.legend(handles=legend_elements, 
+                  title='CV Folds',
+                  loc='lower left',
+                  frameon=True,
+                  fancybox=False,
+                  shadow=False,
+                  fontsize=11,
+                  title_fontsize=13)
+legend.get_frame().set_facecolor('white')
+legend.get_frame().set_edgecolor('#CCCCCC')
+legend.get_frame().set_linewidth(1.5)
+legend.get_title().set_weight('bold')
+
+# Remove axes
+ax.set_axis_off()
+
+
+# Tight layout for clean presentation
+plt.tight_layout(rect=[0, 0, 1, 0.98])
+
+# Save the figure
+plt.savefig(BASE_DATA_PATH / 'SSD_classification_map.png', dpi=300, bbox_inches='tight', 
+            facecolor='white', edgecolor='none')
+plt.savefig(BASE_DATA_PATH / 'SSD_classification_map__all_pops.svg', format='svg', dpi=300, bbox_inches='tight')
+
+# Display
+plt.show()
+
+
+gdf_merged = df_all.copy()
+gdf_merged = gpd.sjoin(gdf, gdf_merged, how='left', predicate='contains')
+
+# Get unique split categories
+splits = gdf_merged['split'].unique()
+splits = [s for s in splits if pd.notna(s)]  # Remove NaN values
+
+# Create color mapping
+color_map = {}
+for i, split_val in enumerate(sorted(splits)):
+    color_key = f'split{(i % 6) + 1}'
+    color_map[split_val] = unhcr_colors[color_key]
+
+# Create figure with professional styling
+fig, ax = plt.subplots(1, 1, figsize=(16, 12), dpi=300)
+fig.patch.set_facecolor('white')
+
+# Plot the base map (all boundaries)
+gdf.boundary.plot(ax=ax, linewidth=0.5, edgecolor='#333333', alpha=0.3)
+
+# Plot each category with its color
+for split_val, color in color_map.items():
+    gdf_split = gdf_merged[gdf_merged['split'] == split_val]
+    gdf_split.plot(ax=ax, color=color, edgecolor='white', linewidth=0.8, alpha=0.85)
+
+# Add regions with no data in light gray
+no_data = gdf_merged[gdf_merged['split'].isna()]
+if len(no_data) > 0:
+    no_data.plot(ax=ax, color='#E8E8E8', edgecolor='white', linewidth=0.8, alpha=0.5)
+
+# Create legend
+legend_elements = []
+for split_val in sorted(splits):
+    legend_elements.append(
+        mpatches.Patch(facecolor=color_map[split_val], edgecolor='white', 
+                      label=str(split_val), linewidth=0.8)
+    )
+
+# Add no data to legend if exists
+if len(no_data) > 0:
+    legend_elements.append(
+        mpatches.Patch(facecolor='#E8E8E8', edgecolor='white', 
+                      label='No Data', linewidth=0.8, alpha=0.5)
+    )
+
+# Style the legend
+legend = ax.legend(handles=legend_elements, 
+                  title='Folds',
+                  loc='lower left',
+                  frameon=True,
+                  fancybox=False,
+                  shadow=False,
+                  fontsize=11,
+                  title_fontsize=13)
+legend.get_frame().set_facecolor('white')
+legend.get_frame().set_edgecolor('#CCCCCC')
+legend.get_frame().set_linewidth(1.5)
+legend.get_title().set_weight('bold')
+
+# Remove axes
+ax.set_axis_off()
+
+
+# Tight layout for clean presentation
+plt.tight_layout(rect=[0, 0, 1, 0.98])
+
+# Save the figure
+plt.savefig(BASE_DATA_PATH / 'SSD_classification_map_all_pops.png', dpi=300, bbox_inches='tight', 
+            facecolor='white', edgecolor='none')
+plt.savefig(BASE_DATA_PATH / 'SSD_classification_map_all_pops.svg', format='svg', dpi=300, bbox_inches='tight')
+# Display
+plt.show()
+
+```
+
+::: panel-tabset
+### A
+
+```{python}
+#%reset -f
+# Data Augmentation
+# here we obtain n**2 grid cells where n = grid_size parameter specified.
+# create sub-grids for all original grids
+# There are the 210 grids in SSD
+print('============== FOLDER A ==============')
+fld = "A"
+threshold = 5
+
+# output_dir_grid = Path(f'rms_fds_obs_in_ssd_aoi_grids_size_20_{folder}')
+output_dir_grid = Path(BASE_DATA_PATH / f'rms_fds_obs_in_ssd_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains')
+output_dir_grid.mkdir(exist_ok=True)
+
+shapefile_path = output_dir_grid / f'rms_fds_obs_in_ssd_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.shp'
+
+# if shapefile_path.exists():
+if output_dir_grid.is_dir():
+    # If shapefile already exists, just read it
+    rms_fds_obs_in_ssd_aoi_grids_A = gpd.read_file(shapefile_path)
+    #print(f"Loaded existing shapefile from {shapefile_path}")
+else:
+    # Otherwise, generate and save it
+    rms_fds_obs_in_ssd_aoi_grids_A = augment_grids_with_observations(
+        ssd_aoi_grids,
+        df_A,
+        grid_size=num_grids
+    )
+    rms_fds_obs_in_ssd_aoi_grids_A.to_file(shapefile_path)
+
+
+rms_fds_obs_in_ssd_aoi_grids_A.columns = ['grid_id', 'index_right', 'id', 'interviewdate', 'comscore_raw', 'comscore', 'pop_groups', 'Quintile', 'type', 'lat', 'lon', 'living_conditions_score',   'living_conditions_category', 'id_level3', 'NAME_3', 'grid_cell_', 'geometry']
+rms_fds_obs_in_ssd_aoi_grids_A = rms_fds_obs_in_ssd_aoi_grids_A[list(orig_ssd_aoi_grids_A.columns)]
+
+ssd_aoi_grids_cbd_A = pd.concat([orig_ssd_aoi_grids_A,rms_fds_obs_in_ssd_aoi_grids_A], ignore_index=True)
+output_dir_grid = Path(output_dir_grid).resolve() # to avoid errors with relative paths resolve creates an absolute path so no errors.
+ssd_aoi_grids_cbd_A.to_csv(output_dir_grid / f'ssd_aug_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.csv', index = False)
+orig_ssd_aoi_grids_A.to_csv(output_dir_grid / f'ssd_orig_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.csv', index = False)
+
+# filtering grids with less than n observations
+df_distrib = rms_fds_obs_in_ssd_aoi_grids_A.geometry.value_counts()
+df_distrib = df_distrib.to_frame().reset_index().query('count >= @threshold').copy()
+df_aug_n_and_above = pd.merge(df_distrib,rms_fds_obs_in_ssd_aoi_grids_A, on='geometry', how='left')
+ssd_aoi_grids_cbd_A_aug_n_and_above = pd.concat([orig_ssd_aoi_grids_A,df_aug_n_and_above], ignore_index=True)
+ssd_aoi_grids_cbd_A_aug_n_and_above.to_csv(output_dir_grid / f'ssd_aug_aoi_grids_size_{num_grids}_fld_{fld}aug_{threshold}_and_above_11112025_contains.csv', index = False)
+
+
+
+data = {
+    "Description": [
+        "Original grids",
+        "Augmented grids",
+        f"Augmented grids with threshold ≥ {threshold}",
+        "Combined grids",
+        f"Merged (Orig + Aug) with threshold ≥ {threshold}"
+    ],
+    "Count": [
+        len(orig_ssd_aoi_grids_A.geometry.unique()),
+        len(rms_fds_obs_in_ssd_aoi_grids_A.geometry.unique()),
+        len(df_aug_n_and_above.geometry.unique()),
+        len(ssd_aoi_grids_cbd_A.geometry.unique()),
+        len(ssd_aoi_grids_cbd_A_aug_n_and_above.geometry.unique())
+    ]
+}
+
+
+summary_df = pd.DataFrame(data)
+summary_df
+
+
+```
+
+Crosstab of original grids:
+
+```{python}
+ct = pd.crosstab(
+    
+    orig_ssd_aoi_grids_A['NAME_3'],
+    orig_ssd_aoi_grids_A['pop_groups'],
+    margins=True
+)
+
+ct
+```
+
+Crosstab of augmented grids:
+
+```{python}
+
+ct = pd.crosstab(
+    
+    ssd_aoi_grids_cbd_A['NAME_3'],
+    ssd_aoi_grids_cbd_A['pop_groups'],
+    margins=True
+)
+
+ct
+```
+
+### B
+
+```{python}
+print('============== FOLDER B ==============')
+fld = "B"
+
+# output_dir_grid = Path(f'rms_fds_obs_in_ssd_aoi_grids_size_20_{folder}')
+output_dir_grid = Path(BASE_DATA_PATH / f'rms_fds_obs_in_ssd_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains')
+output_dir_grid.mkdir(exist_ok=True)
+
+shapefile_path = output_dir_grid / f'rms_fds_obs_in_ssd_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.shp'
+
+# if shapefile_path.exists():
+if output_dir_grid.is_dir():
+    # If shapefile already exists, just read it
+    rms_fds_obs_in_ssd_aoi_grids_B = gpd.read_file(shapefile_path)
+    #print(f"Loaded existing shapefile from {shapefile_path}")
+else:
+    # Otherwise, generate and save it
+    rms_fds_obs_in_ssd_aoi_grids_B = augment_grids_with_observations(
+        ssd_aoi_grids,
+        df_B,
+        grid_size=num_grids
+    )
+    rms_fds_obs_in_ssd_aoi_grids_B.to_file(shapefile_path)
+    
+
+rms_fds_obs_in_ssd_aoi_grids_B.columns = ['grid_id', 'index_right', 'id', 'interviewdate', 'comscore_raw', 'comscore', 'pop_groups', 'Quintile', 'type', 'lat', 'lon', 'living_conditions_score',   'living_conditions_category', 'id_level3', 'NAME_3', 'grid_cell_', 'geometry']
+rms_fds_obs_in_ssd_aoi_grids_B = rms_fds_obs_in_ssd_aoi_grids_B[list(orig_ssd_aoi_grids_B.columns)]
+ssd_aoi_grids_cbd_B = pd.concat([orig_ssd_aoi_grids_B,rms_fds_obs_in_ssd_aoi_grids_B], ignore_index=True)
+output_dir_grid = Path(output_dir_grid).resolve() 
+ssd_aoi_grids_cbd_B.to_csv(output_dir_grid / f'ssd_aug_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.csv', index = False)
+orig_ssd_aoi_grids_B.to_csv(output_dir_grid / f'ssd_orig_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.csv', index = False)
+
+
+# filtering grids with less than n observations
+df_distrib = rms_fds_obs_in_ssd_aoi_grids_B.geometry.value_counts()
+df_distrib = df_distrib.to_frame().reset_index().query('count >= @threshold').copy()
+df_aug_n_and_above = pd.merge(df_distrib,rms_fds_obs_in_ssd_aoi_grids_B, on='geometry', how='left')
+ssd_aoi_grids_cbd_B_aug_n_and_above = pd.concat([orig_ssd_aoi_grids_B,df_aug_n_and_above], ignore_index=True)
+ssd_aoi_grids_cbd_B_aug_n_and_above.to_csv(output_dir_grid / f'ssd_aug_aoi_grids_size_{num_grids}_fld_{fld}aug_{threshold}_and_above_11112025_contains.csv', index = False)
+
+
+
+data = {
+    "Description": [
+        "Original grids",
+        "Augmented grids",
+        f"Augmented grids with threshold ≥ {threshold}",
+        "Combined grids",
+        f"Merged (Orig + Aug) with threshold ≥ {threshold}"
+    ],
+    "Count": [
+        len(orig_ssd_aoi_grids_B.geometry.unique()),
+        len(rms_fds_obs_in_ssd_aoi_grids_B.geometry.unique()),
+        len(df_aug_n_and_above.geometry.unique()),
+        len(ssd_aoi_grids_cbd_B.geometry.unique()),
+        len(ssd_aoi_grids_cbd_B_aug_n_and_above.geometry.unique())
+    ]
+}
+
+
+summary_df = pd.DataFrame(data)
+summary_df
+
+
+```
+
+Crosstab of original grids:
+
+```{python}
+ct = pd.crosstab(
+    
+    orig_ssd_aoi_grids_B['NAME_3'],
+    orig_ssd_aoi_grids_B['pop_groups'],
+    margins=True
+)
+
+ct
+```
+
+Crosstab of augmented grids:
+
+```{python}
+
+ct = pd.crosstab(
+    
+    ssd_aoi_grids_cbd_B['NAME_3'],
+    ssd_aoi_grids_cbd_B['pop_groups'],
+    margins=True
+)
+
+ct
+```
+
+### C
+
+```{python}
+print('============== FOLDER C ==============')
+fld = "C"
+
+
+# output_dir_grid = Path(f'rms_fds_obs_in_ssd_aoi_grids_size_20_{folder}')
+output_dir_grid = Path(BASE_DATA_PATH / f'rms_fds_obs_in_ssd_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains')
+output_dir_grid.mkdir(exist_ok=True)
+
+shapefile_path = output_dir_grid / f'rms_fds_obs_in_ssd_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.shp'
+
+# if shapefile_path.exists():
+if output_dir_grid.is_dir():
+    # If shapefile already exists, just read it
+    rms_fds_obs_in_ssd_aoi_grids_C = gpd.read_file(shapefile_path)
+    #print(f"Loaded existing shapefile from {shapefile_path}")
+else:
+    # Otherwise, generate and save it
+    rms_fds_obs_in_ssd_aoi_grids_C = augment_grids_with_observations(
+        ssd_aoi_grids,
+        df_C,
+        grid_size=num_grids
+    )
+    rms_fds_obs_in_ssd_aoi_grids_C.to_file(shapefile_path)
+
+rms_fds_obs_in_ssd_aoi_grids_C.columns = ['grid_id', 'index_right', 'id', 'interviewdate', 'comscore_raw', 'comscore', 'pop_groups', 'Quintile', 'type', 'lat', 'lon', 'living_conditions_score',   'living_conditions_category', 'id_level3', 'NAME_3', 'grid_cell_', 'geometry']
+rms_fds_obs_in_ssd_aoi_grids_C = rms_fds_obs_in_ssd_aoi_grids_C[list(orig_ssd_aoi_grids_C.columns)]
+
+ssd_aoi_grids_cbd_C = pd.concat([orig_ssd_aoi_grids_C,rms_fds_obs_in_ssd_aoi_grids_C], ignore_index=True)
+output_dir_grid = Path(output_dir_grid).resolve() 
+ssd_aoi_grids_cbd_C.to_csv(output_dir_grid / f'ssd_aug_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.csv', index = False)
+orig_ssd_aoi_grids_C.to_csv(output_dir_grid / f'ssd_orig_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.csv', index = False)
+
+
+# filtering grids with less than n observations
+df_distrib = rms_fds_obs_in_ssd_aoi_grids_C.geometry.value_counts()
+df_distrib = df_distrib.to_frame().reset_index().query('count >= @threshold').copy()
+df_aug_n_and_above = pd.merge(df_distrib,rms_fds_obs_in_ssd_aoi_grids_C, on='geometry', how='left')
+ssd_aoi_grids_cbd_C_aug_n_and_above = pd.concat([orig_ssd_aoi_grids_C,df_aug_n_and_above], ignore_index=True)
+ssd_aoi_grids_cbd_C_aug_n_and_above.to_csv(output_dir_grid / f'ssd_aug_aoi_grids_size_{num_grids}_fld_{fld}aug_{threshold}_and_above_11112025_contains.csv', index = False)
+
+
+data = {
+    "Description": [
+        "Original grids",
+        "Augmented grids",
+        f"Augmented grids with threshold ≥ {threshold}",
+        "Combined grids",
+        f"Merged (Orig + Aug) with threshold ≥ {threshold}"
+    ],
+    "Count": [
+        len(orig_ssd_aoi_grids_C.geometry.unique()),
+        len(rms_fds_obs_in_ssd_aoi_grids_C.geometry.unique()),
+        len(df_aug_n_and_above.geometry.unique()),
+        len(ssd_aoi_grids_cbd_C.geometry.unique()),
+        len(ssd_aoi_grids_cbd_C_aug_n_and_above.geometry.unique())
+    ]
+}
+
+
+summary_df = pd.DataFrame(data)
+summary_df
+
+
+```
+
+Crosstab of original grids:
+
+```{python}
+ct = pd.crosstab(
+    
+    orig_ssd_aoi_grids_C['NAME_3'],
+    orig_ssd_aoi_grids_C['pop_groups'],
+    margins=True
+)
+
+ct
+```
+
+Crosstab of augmented grids:
+
+```{python}
+
+ct = pd.crosstab(
+    
+    ssd_aoi_grids_cbd_C['NAME_3'],
+    ssd_aoi_grids_cbd_C['pop_groups'],
+    margins=True
+)
+
+ct
+```
+
+### D
+
+```{python}
+print('============== FOLDER D ==============')
+fld = "D"
+
+# output_dir_grid = Path(f'rms_fds_obs_in_ssd_aoi_grids_size_20_{folder}')
+output_dir_grid = Path(BASE_DATA_PATH / f'rms_fds_obs_in_ssd_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains')
+output_dir_grid.mkdir(exist_ok=True)
+
+shapefile_path = output_dir_grid / f'rms_fds_obs_in_ssd_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.shp'
+
+# if shapefile_path.exists():
+if output_dir_grid.is_dir():
+    # If shapefile already exists, just read its
+    rms_fds_obs_in_ssd_aoi_grids_D = gpd.read_file(shapefile_path)
+    #print(f"Loaded existing shapefile from {shapefile_path}")
+else:
+    # Otherwise, generate and save it
+    rms_fds_obs_in_ssd_aoi_grids_D = augment_grids_with_observations(
+        ssd_aoi_grids,
+        df_D,
+        grid_size=num_grids
+    )
+    rms_fds_obs_in_ssd_aoi_grids_D.to_file(shapefile_path)
+    
+
+rms_fds_obs_in_ssd_aoi_grids_D.columns = ['grid_id', 'index_right', 'id', 'interviewdate', 'comscore_raw', 'comscore', 'pop_groups', 'Quintile', 'type', 'lat', 'lon', 'living_conditions_score',   'living_conditions_category', 'id_level3', 'NAME_3', 'grid_cell_', 'geometry']
+rms_fds_obs_in_ssd_aoi_grids_D = rms_fds_obs_in_ssd_aoi_grids_D[list(orig_ssd_aoi_grids_D.columns)]
+
+ssd_aoi_grids_cbd_D = pd.concat([orig_ssd_aoi_grids_D,rms_fds_obs_in_ssd_aoi_grids_D], ignore_index=True)
+output_dir_grid = Path(output_dir_grid).resolve() 
+ssd_aoi_grids_cbd_D.to_csv(output_dir_grid / f'ssd_aug_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.csv', index = False)
+orig_ssd_aoi_grids_D.to_csv(output_dir_grid / f'ssd_orig_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_11112025_contains.csv', index = False)
+
+
+# filtering grids with less than n observations
+df_distrib = rms_fds_obs_in_ssd_aoi_grids_D.geometry.value_counts()
+df_distrib = df_distrib.to_frame().reset_index().query('count >= @threshold').copy()
+df_aug_n_and_above = pd.merge(df_distrib,rms_fds_obs_in_ssd_aoi_grids_D, on='geometry', how='left')
+ssd_aoi_grids_cbd_D_aug_n_and_above = pd.concat([orig_ssd_aoi_grids_D,df_aug_n_and_above], ignore_index=True)
+ssd_aoi_grids_cbd_D_aug_n_and_above.to_csv(output_dir_grid / f'ssd_aug_aoi_grids_size_{num_grids}_fld_{fld}aug_{threshold}_and_above_11112025_contains.csv', index = False)
+
+
+data = {
+    "Description": [
+        "Original grids",
+        "Augmented grids",
+        f"Augmented grids with threshold ≥ {threshold}",
+        "Combined grids",
+        f"Merged (Orig + Aug) with threshold ≥ {threshold}"
+    ],
+    "Count": [
+        len(orig_ssd_aoi_grids_D.geometry.unique()),
+        len(rms_fds_obs_in_ssd_aoi_grids_D.geometry.unique()),
+        len(df_aug_n_and_above.geometry.unique()),
+        len(ssd_aoi_grids_cbd_D.geometry.unique()),
+        len(ssd_aoi_grids_cbd_D_aug_n_and_above.geometry.unique())
+    ]
+}
+
+
+summary_df = pd.DataFrame(data)
+summary_df
+
+
+```
+
+Crosstab of original grids:
+
+```{python}
+ct = pd.crosstab(
+    
+    orig_ssd_aoi_grids_D['NAME_3'],
+    orig_ssd_aoi_grids_D['pop_groups'],
+    margins=True
+)
+
+ct
+```
+
+Crosstab of augmented grids:
+
+```{python}
+
+ct = pd.crosstab(
+    
+    ssd_aoi_grids_cbd_D['NAME_3'],
+    ssd_aoi_grids_cbd_D['pop_groups'],
+    margins=True
+)
+
+ct
+
+# ::: {layout-ncol=2}
+#   [Densely populated area around a refugee camp]: grid_area.png {#fig-grid}
+#   [Generating additional snapshots of the area]: grid_augmentation_gif.gif {#fig-subgrid}
+# :::
+```
+:::
+::::

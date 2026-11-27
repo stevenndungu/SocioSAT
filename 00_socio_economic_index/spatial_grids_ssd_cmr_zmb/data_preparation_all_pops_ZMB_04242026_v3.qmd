@@ -1,0 +1,1351 @@
+---
+title: "Data Preparation - Transfer Learning"
+subtitle: "Spatial Grid Generation & Data Augmentation for Zambia"
+title-block-banner: true
+format:
+  html:
+    theme: [cosmo, ../index_construction/custom.scss]
+    page-layout: full
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    toc-title: "Contents"
+    number-sections: true
+    smooth-scroll: true
+    anchor-sections: true
+    code-overflow: wrap
+    code-fold: true
+    code-tools: true
+    fig-align: center
+    fig-responsive: true
+editor: visual
+date: 2025-10-05
+author:
+  - name: Steven et al.
+    affiliation: UNHCR
+date-format: long
+execute:
+  warning: false
+  message: false
+  echo: false
+---
+
+:::::::: screen-page
+```{python}
+#%reset -f
+#| echo: false
+
+# conda env list
+
+
+import os
+# set current working directory:
+os.chdir('path/to/your/project/directory')  # Update this path to your project directory
+from utils import *
+import numpy as np
+import re
+import seaborn as sns
+import matplotlib.pyplot as plt
+from pathlib import Path
+import matplotlib.patches as mpatches
+from matplotlib.colors import ListedColormap
+import matplotlib.image as mpimg
+from matplotlib.lines import Line2D
+
+# =============================================================================
+# GLOBAL CONFIGURATION
+# =============================================================================
+# Toggle this to True when you want to regenerate all cached data
+FORCE_RECREATE = False
+
+# Version identifier for output files (change when data processing logic changes)
+VERSION = "v2_04242026"
+
+# Grid augmentation parameters
+NUM_GRIDS = 30
+OBSERVATION_THRESHOLD = 5  # Minimum observations per grid to include
+
+# FOLD_CONFIG = {
+#     'A': {'regions': ['Lusaka','Chongwe','Chilanga', 'Kafue','Shibuyunji','Chibombo']},
+#     'B': {'regions': ['Kaoma','Lukulu','Luampa']},
+#     'C': {'regions': ['Kalumbila', 'Solwezi']},
+#     'D': {'regions': ['Nchelenge','Kawambwa']},
+# }
+
+# Cross-validation fold configuration
+FOLD_CONFIG = {
+    'A': {'regions': ['Lusaka','Chilanga', 'Kawambwa','Kalumbila', 'Lukulu' ]},
+    'B': {'regions': ['Kaoma','Chibombo', 'Luampa','Shibuyunji']},
+    'C': {'regions': ['Chongwe','Nchelenge' ]},
+    'D': {'regions': ['Solwezi','Kafue']},
+}
+
+logger.info(f"Configuration loaded: VERSION={VERSION}, FORCE_RECREATE={FORCE_RECREATE}")
+
+# UNHCR color palette
+# Primary UNHCR blue and complementary colors for categorical data
+unhcr_colors = {
+    'split1': '#0072BC',  # UNHCR Blue
+    'split2': '#00B398',  # UNHCR Teal
+    'split3': '#EF4A60',  # UNHCR Red
+    'split4': '#FAB816',  # UNHCR Yellow
+    'split5': '#8B4789',  # Purple
+    'split6': '#666666',  # Gray
+}
+
+def plot_regression_plots(df_valid: pd.DataFrame, df_test: pd.DataFrame):
+    """Generates and saves a side-by-side regression plot for validation and test sets."""
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6), sharex=True, sharey=True)
+    
+    sns.set_theme(style="white")
+
+    # Validation Plot
+    sns.regplot(x='ground_truth', y='predictions', data=df_valid,
+                line_kws={'color': 'red', 'lw': 2}, ax=axes[0])
+    axes[0].set_title('Validation Set Performance', fontsize=14, fontweight='bold')
+    axes[0].set_xlabel('Ground Truth', fontsize=12)
+    axes[0].set_ylabel('Predicted', fontsize=12)
+
+
+    # Test Plot
+    sns.regplot(x='ground_truth', y='predictions', data=df_test,
+                line_kws={'color': 'red', 'lw': 2}, ax=axes[1])
+    axes[1].set_title('Test Set Performance', fontsize=14, fontweight='bold')
+    axes[1].set_xlabel('Ground Truth', fontsize=12)
+    axes[1].set_ylabel('') 
+
+    # --- Add diagonal y=x line to both plots ---
+
+    # 1. Determine the global min and max across all data
+    # (Combine relevant columns from both dataframes)
+    combined_data = pd.concat([
+        df_valid[['ground_truth', 'predictions']],
+        df_test[['ground_truth', 'predictions']]
+    ])
+    
+    min_val = np.min(combined_data.values)
+    max_val = np.max(combined_data.values)
+    
+    # 2. Plot the y=x line on both axes
+    for ax in axes:
+        ax.plot([min_val, max_val], [min_val, max_val], 
+                color='black', linestyle='--', linewidth=1.2, label='Ideal (y=x line)')
+        ax.legend() # Add legend to show the line's label
+
+    plt.tight_layout() # Adjusts plot to prevent overlap
+    plt.show()
+
+
+```
+
+## Data Augmentation Strategy {#sec-augmentation}
+
+::: callout-note
+## Overview
+
+Data augmentation techniques generate training samples that preserve geophysical meaning while enhancing model invariance to factors such as cloud cover, illumination variability, and seasonal shifts.
+:::
+
+Typically, common approaches include cropping, rotation, flipping, mask-aware erasing, brightness adjustments, and noise injection.
+
+In addition to these conventional methods, given the high population density of refugees and host communities around the camps, we implement a **grid-based sampling strategy** designed to balance sample quantity with spatial heterogeneity. This approach involves capturing multiple spatial snapshots of densely populated areas to enrich the grid-level training data.
+
+::: methodology-box
+### Systematic Procedure
+
+We use the following procedure to maximize the number of snapshots from a single grid:
+
+1.  On a grid area covering approximately 45.65 $\text{km}^2$ (6.72 $\times$ 6.72), subdivide it into $n$ equal subgrids; for illustration, $n=2$.
+2.  Identify the **centroids** of each subgrid.
+3.  Using the centroids as the center, generate grids of size 6.72 km $\times$ 6.72 km.
+:::
+
+![Generating additional snapshots of the area](grid_augmentation_gif.gif){#fig-subgrid}
+
+```{python}
+
+#%%
+#########################################################################################
+###  Zambia - localised index
+#########################################################################################
+BASE_DATA_PATH = Path('../data/')
+gdf_camps = gpd.read_file(BASE_DATA_PATH / 'unhcr_refugee_camps_shapefile/unhcr_refugee_camps.shp')
+wealth_index_zmb =  pd.read_csv(r"C:\Users\NDUNGUST\OneDrive - UNHCR\work\SocioSat Project resources\unhcr_ssd_cmr_zmb_data\aligned_data_wealth_index\main_WI_fds_assets_with_socioeconomic_index_zmb_01142026.csv")
+
+wealth_index_zmb = gpd.GeoDataFrame(
+        wealth_index_zmb, 
+        geometry=gpd.points_from_xy(wealth_index_zmb.lon, wealth_index_zmb.lat), 
+        crs="EPSG:4326"
+    )
+
+# output_dir = Path(BASE_DATA_PATH / 'wealth_index_zmb')
+# output_dir.mkdir(exist_ok=True)
+
+
+# wealth_index_zmb.to_file((output_dir / 'wealth_index_zmb.shp'))
+
+# Load data
+gdf_aoi_zmb = load_aoi(BASE_DATA_PATH / 'gadm41_ZMB_shp/gadm41_ZMB_2.shp')
+gdf_ctry_zmb = load_aoi(BASE_DATA_PATH / 'gadm41_ZMB_shp/gadm41_ZMB_0.shp')
+# ZMB admin level 3 boundaries
+gdf_zmb = gpd.read_file(BASE_DATA_PATH /'gadm41_ZMB_shp/gadm41_ZMB_2.shp').reset_index()
+gdf_level3_zmb = gdf_zmb[['index' ,'NAME_2', 'geometry']]
+gdf_level3_zmb.columns = ['id_level3' ,'NAME_2', 'geometry']
+
+
+# ###########################################################################################
+# # Generate grids in the areas of interest
+# ###########################################################################################
+
+# refer processing_zambia_v2.ipynb for the code to generate the grids. The generated grids are exported as a geopackage file and imported here for further processing.
+
+###########################################################################################
+###########################################################################################
+# import the exported filtered grids
+grids_zmb = gpd.read_file(r'C:\Users\NDUNGUST\OneDrive - UNHCR\work\SocioSat Project resources\transfer_learning\00_socio_economic_index\data\unhcr_zam_2025_fds_v2_data\zambia_672_grid_aoi.gpkg')
+# print(f'Number of zmb grids: {len(grids_zmb)}')
+print('Unique grid IDs zmb:', grids_zmb['geometry'].nunique())
+###########################################################################################
+
+```
+
+::::: Country
+## Zambia {#sec-zambia}
+
+::: callout-tip
+## Cross-Validation Strategy
+
+A **4-fold spatial cross-validation** approach is used, splitting administrative regions into geographically distinct folds to avoid spatial leakage.
+:::
+
+| **Fold** | **Administrative Region(s)**                           |
+|:--------:|:-------------------------------------------------------|
+|  **A**   | Lusaka, Chongwe, Chilanga, Kafue, Shibuyunji, Chibombo |
+|  **B**   | Kaoma, Lukulu, Luampa                                  |
+|  **C**   | Kalumbila, Solwezi                                     |
+|  **D**   | Nchelenge, Kawambwa                                    |
+
+: Cross-validation fold assignments {#tbl-folds .striped .hover}
+
+```{python}
+
+df_zmb = gpd.sjoin(wealth_index_zmb, gdf_level3_zmb, how='left', predicate='intersects')
+
+# Use regions from global config
+folder_A = FOLD_CONFIG['A']['regions']
+folder_B = FOLD_CONFIG['B']['regions']
+folder_C = FOLD_CONFIG['C']['regions']
+folder_D = FOLD_CONFIG['D']['regions']
+
+
+# ###camps
+# filter refugee camps
+gdf_camps = gdf_camps[['name', 'geometry']]
+gdf_camps = gdf_camps.reset_index(drop=True)
+if gdf_level3_zmb.crs != gdf_camps.crs:
+    gdf_camps = gdf_camps.to_crs(gdf_level3_zmb.crs)
+camps_within_zmb = gpd.sjoin(gdf_camps, gdf_ctry_zmb, how='inner')#[['name', 'geometry']]
+# output_dir = Path(BASE_DATA_PATH / 'camps_within_zmb')
+# output_dir.mkdir(exist_ok=True)
+# camps_within_zmb.to_file(BASE_DATA_PATH / 'camps_within_zmb/camps_within_zmb.shp')
+
+# We have 3 camps in Zambia in the areas of interest: Meheba, Mayukwayukwa, and Mantapala. These camps are located in the northwestern part of the country, near the border with the Democratic Republic of Congo (DRC). The camps are primarily hosting refugees from the DRC and Angola.
+
+# Mayukwayukwa
+
+camps_within_Mayukwayukwa = camps_within_zmb.query("name == 'Mayukwayukwa' ")[['name', 'geometry']]
+wealth_index_zmb_Mayukwayukwa = gpd.sjoin(wealth_index_zmb, camps_within_Mayukwayukwa, how='inner')
+wealth_index_zmb_Mayukwayukwa = wealth_index_zmb_Mayukwayukwa.drop_duplicates(subset=['geometry'])
+
+# Mayukwayukwa
+
+camps_within_Meheba = camps_within_zmb.query("name == 'Meheba' ")[['name', 'geometry']]
+wealth_index_zmb_Meheba = gpd.sjoin(wealth_index_zmb, camps_within_Meheba, how='inner')
+wealth_index_zmb_Meheba = wealth_index_zmb_Meheba.drop_duplicates(subset=['geometry'])
+# Mayukwayukwa
+camps_within_Mantapala = camps_within_zmb.query("name == 'Mantapala' ")[['name', 'geometry']]
+wealth_index_zmb_Mantapala = gpd.sjoin(wealth_index_zmb, camps_within_Mantapala, how='inner')
+wealth_index_zmb_Mantapala = wealth_index_zmb_Mantapala.drop_duplicates(subset=['geometry'])
+
+
+total_obs = len(wealth_index_zmb)
+mayukwayukwa_obs = len(wealth_index_zmb_Mayukwayukwa)
+meheba_obs = len(wealth_index_zmb_Meheba)
+mantapala_obs = len(wealth_index_zmb_Mantapala)
+
+all_camps_obs = mayukwayukwa_obs + meheba_obs + mantapala_obs
+outside_camps_obs = total_obs - all_camps_obs
+camp_share = all_camps_obs / total_obs if total_obs > 0 else 0
+
+
+summary_table = pd.DataFrame({
+    "Category": [
+        "Total Zambia survey",
+        "Mayukwayukwa camp",
+        "Meheba camp",
+        "Mantapala camp",
+        "All camps",
+        "Outside camps"
+    ],
+    "Observations": [
+        total_obs,
+        mayukwayukwa_obs,
+        meheba_obs,
+        mantapala_obs,
+        all_camps_obs,
+        outside_camps_obs
+    ],
+    "Percent of total": [
+        100.00,
+        round(mayukwayukwa_obs / total_obs * 100, 2),
+        round(meheba_obs / total_obs * 100, 2),
+        round(mantapala_obs / total_obs * 100, 2),
+        round(all_camps_obs / total_obs * 100, 2),
+        round(outside_camps_obs / total_obs * 100, 2)
+    ]
+})
+
+print(f"\nCamps vs total: {all_camps_obs} / {total_obs} = {camp_share:.2%}")
+
+
+# Create sub–dataframes 
+df_A = df_zmb[df_zmb['NAME_2'].isin(folder_A)].copy()
+# group asylum seekers and refugees together
+# refugee communities live among the host community members not in camps.
+# zmb_refugee_returnees_in_folder_A = df.query("pop_groups == 'Refugee returnees'")
+
+# test = (
+#     gpd.sjoin(zmb_refugee_returnees_in_folder_A[['geometry']], gdf_camps, how='inner', predicate='contains')
+#    )
+
+# output_dir_grid = Path(f'zmb_refugee_returnees_in_folder_A')
+# output_dir_grid.mkdir(exist_ok=True)
+
+# zmb_refugee_returnees_in_folder_A.to_file(output_dir_grid / 'zmb_refugee_returnees_in_folder_A.shp')
+
+df_A = df_A.drop(columns='index_right')
+df_A = df_A.drop_duplicates(subset=['geometry'])
+# df_A = (
+#     gpd.sjoin(df_A,camps_within_zmb, how='inner', predicate='contains')
+#    )
+
+
+df_B = df_zmb[df_zmb['NAME_2'].isin(folder_B)].copy()
+df_B = df_B.drop(columns='index_right')
+df_B = df_B.drop_duplicates(subset=['geometry'])
+# df_B = (
+#     gpd.sjoin(df_B,camps_within_zmb, how='inner', predicate='contains')
+#    )
+
+df_C = df_zmb[df_zmb['NAME_2'].isin(folder_C)].copy()
+df_C = df_C.drop(columns='index_right')
+df_C = df_C.drop_duplicates(subset=['geometry'])
+# df_C = (
+#     gpd.sjoin(df_C,camps_within_zmb, how='inner', predicate='contains')
+#    )
+
+df_D = df_zmb[df_zmb['NAME_2'].isin(folder_D)].copy()
+df_D = df_D.drop(columns='index_right')
+df_D = df_D.drop_duplicates(subset=['geometry'])
+
+# df_D = (
+#     gpd.sjoin(df_D,camps_within_zmb, how='inner', predicate='contains')
+#    )
+
+
+
+all_folders = folder_A + folder_B + folder_C + folder_D 
+
+# Select rows where NAME_2 is NOT in any folder
+df_rest = df_zmb[~df_zmb['NAME_2'].isin(all_folders)].copy()
+df_rest = df_rest.drop(columns='index_right')
+
+
+
+
+df_all = df_zmb[df_zmb['NAME_2'].isin(all_folders)].copy()
+df_all = df_all[['NAME_2','geometry']]
+df_all['split'] = np.where(df_all['NAME_2'].isin(folder_A), 'A',
+                               np.where(df_all['NAME_2'].isin(folder_B), 'B',
+                                    np.where(df_all['NAME_2'].isin(folder_C), 'C',
+                                        np.where(df_all['NAME_2'].isin(folder_D), 'D', 'Unknown'))))
+
+grids_zmb = grids_zmb.reset_index()
+grids_zmb = grids_zmb.rename(columns={'index': 'grid_id'}).copy()[['grid_id', 'geometry']]
+
+zmb_aoi_grids = grids_zmb.copy()[['grid_id', 'geometry']]
+zmb_aoi_grids = zmb_aoi_grids.drop_duplicates(subset=['geometry'])
+
+
+# Use global config for grid size
+num_grids = NUM_GRIDS
+
+orig_zmb_aoi_grids_A = (
+    gpd.sjoin(zmb_aoi_grids, df_A, how='inner', predicate='contains')
+   )
+
+average_A = (
+    orig_zmb_aoi_grids_A
+    .groupby("geometry")["socioeconomic_index_0_100"]
+    .agg(["count", "mean"])
+    .reset_index()
+)
+average_A.columns = ['geometry', 'Num_grids', 'comscore']
+
+average_A = gpd.GeoDataFrame(average_A, geometry="geometry", crs=orig_zmb_aoi_grids_A.crs)
+
+orig_zmb_aoi_grids_A = orig_zmb_aoi_grids_A.drop_duplicates(subset=['geometry']).reset_index(drop=True)
+
+orig_zmb_aoi_grids_A = pd.concat([orig_zmb_aoi_grids_A, average_A[['Num_grids', 'comscore']]], axis=1).drop(columns=['socioeconomic_index_0_100'])
+
+output_dir = Path(BASE_DATA_PATH /'orig_zmb_aoi_grids_A')
+output_dir.mkdir(exist_ok=True)
+orig_zmb_aoi_grids_A.to_file(output_dir / 'orig_zmb_aoi_grids_A.shp')
+
+output_dir = Path(BASE_DATA_PATH /'df_A')
+output_dir.mkdir(exist_ok=True)
+df_A.to_file(output_dir / 'df_A.shp')
+
+orig_zmb_aoi_grids_B = (
+    gpd.sjoin(zmb_aoi_grids, df_B, how='inner', predicate='contains')
+   ) 
+average_B = (
+    orig_zmb_aoi_grids_B
+    .groupby("geometry")["socioeconomic_index_0_100"]
+    .agg(["count", "mean"])
+    .reset_index()
+)
+average_B.columns = ['geometry', 'Num_grids', 'comscore']
+
+average_B = gpd.GeoDataFrame(average_B, geometry="geometry", crs=orig_zmb_aoi_grids_B.crs)
+
+orig_zmb_aoi_grids_B = orig_zmb_aoi_grids_B.drop_duplicates(subset=['geometry']).reset_index(drop=True)
+
+orig_zmb_aoi_grids_B = pd.concat([orig_zmb_aoi_grids_B, average_B[['Num_grids', 'comscore']]], axis=1).drop(columns=['socioeconomic_index_0_100'])
+
+
+output_dir = Path(BASE_DATA_PATH /'orig_zmb_aoi_grids_B')
+output_dir.mkdir(exist_ok=True)
+orig_zmb_aoi_grids_B.to_file(output_dir / 'orig_zmb_aoi_grids_B.shp')
+
+output_dir = Path(BASE_DATA_PATH /'df_B')
+output_dir.mkdir(exist_ok=True)
+df_B.to_file(output_dir / 'df_B.shp')
+
+orig_zmb_aoi_grids_C = (
+    gpd.sjoin(zmb_aoi_grids, df_C, how='inner', predicate='contains')
+   )
+
+average_C = (
+    orig_zmb_aoi_grids_C
+    .groupby("geometry")["socioeconomic_index_0_100"]
+    .agg(["count", "mean"])
+    .reset_index()
+)
+average_C.columns = ['geometry', 'Num_grids', 'comscore']
+
+average_C = gpd.GeoDataFrame(average_C, geometry="geometry", crs=orig_zmb_aoi_grids_C.crs)
+
+orig_zmb_aoi_grids_C = orig_zmb_aoi_grids_C.drop_duplicates(subset=['geometry']).reset_index(drop=True)
+
+orig_zmb_aoi_grids_C = pd.concat([orig_zmb_aoi_grids_C, average_C[['Num_grids', 'comscore']]], axis=1).drop(columns=['socioeconomic_index_0_100'])
+
+
+output_dir = Path(BASE_DATA_PATH /'orig_zmb_aoi_grids_C')
+output_dir.mkdir(exist_ok=True)
+orig_zmb_aoi_grids_C.to_file(output_dir / 'orig_zmb_aoi_grids_C.shp')
+
+output_dir = Path(BASE_DATA_PATH /'df_C')
+output_dir.mkdir(exist_ok=True)
+df_C.to_file(output_dir / 'df_C.shp')
+
+orig_zmb_aoi_grids_D = (
+    gpd.sjoin(zmb_aoi_grids, df_D, how='inner', predicate='contains')
+   ) 
+average_D = (
+    orig_zmb_aoi_grids_D
+    .groupby("geometry")["socioeconomic_index_0_100"]
+    .agg(["count", "mean"])
+    .reset_index()
+)
+average_D.columns = ['geometry', 'Num_grids', 'comscore']
+
+average_D = gpd.GeoDataFrame(average_D, geometry="geometry", crs=orig_zmb_aoi_grids_D.crs)
+
+orig_zmb_aoi_grids_D = orig_zmb_aoi_grids_D.drop_duplicates(subset=['geometry']).reset_index(drop=True)
+
+orig_zmb_aoi_grids_D = pd.concat([orig_zmb_aoi_grids_D, average_D[['Num_grids', 'comscore']]], axis=1).drop(columns=['socioeconomic_index_0_100'])
+
+
+output_dir = Path(BASE_DATA_PATH /'orig_zmb_aoi_grids_D')
+output_dir.mkdir(exist_ok=True)
+orig_zmb_aoi_grids_D.to_file(output_dir / 'orig_zmb_aoi_grids_D.shp')
+
+output_dir = Path(BASE_DATA_PATH /'df_D')
+output_dir.mkdir(exist_ok=True)
+df_D.to_file(output_dir / 'df_D.shp')
+
+# orig_zmb_aoi_grids_E = (
+#     gpd.sjoin(zmb_aoi_grids, df_E, how='inner', predicate='contains')
+#    ) 
+
+# res_table = crosstab_with_percentages(
+#     fine_tune_train_data,
+#     row_col='pop_groups',
+#     col_col='split',
+#     col_order=['train', 'valid', 'test'],
+#     include_total=True
+# )
+
+# res_table
+
+# df = pd.DataFrame(ct).reset_index()
+# df = dt.iloc[:-1].reset_index(drop=True)
+# df.columns.name = None
+# df = dt[['NAME_2', 'IDPs', 'Refugee returnees', 'host community member', 'refugee', 'All']]
+# df
+
+summary_table
+
+```
+
+```{python}
+#| layout-ncol: 2
+# Visualize the splits on the map
+
+# Ensure same CRS
+
+if camps_within_zmb.crs != gdf_level3_zmb.crs:
+    camps_within_zmb = camps_within_zmb.to_crs(gdf_level3_zmb.crs)
+
+gdf_merged = df_all.copy()
+gdf_merged = gpd.sjoin(gdf_level3_zmb, gdf_merged, how='left', predicate='contains')
+
+# Get unique split categories
+splits = gdf_merged['split'].dropna().unique()
+splits = sorted(splits)
+
+# Create color mapping
+color_map = {}
+for i, split_val in enumerate(splits):
+    color_key = f'split{(i % 6) + 1}'
+    color_map[split_val] = unhcr_colors[color_key]
+
+# Create figure
+fig, ax = plt.subplots(1, 1, figsize=(16, 12), dpi=300)
+fig.patch.set_facecolor('white')
+
+# 1. Base boundaries
+gdf_level3_zmb.boundary.plot(
+    ax=ax,
+    linewidth=0.5,
+    edgecolor='#333333',
+    alpha=0.3,
+    zorder=1
+)
+
+# 2. Plot split polygons
+for split_val, color in color_map.items():
+    gdf_split = gdf_merged[gdf_merged['split'] == split_val]
+    gdf_split.plot(
+        ax=ax,
+        color=color,
+        edgecolor='white',
+        linewidth=0.8,
+        alpha=0.75,   # slightly transparent so camps remain visible
+        zorder=2
+    )
+
+# 3. No-data polygons
+no_data = gdf_merged[gdf_merged['split'].isna()]
+if len(no_data) > 0:
+    no_data.plot(
+        ax=ax,
+        color='#E8E8E8',
+        edgecolor='white',
+        linewidth=0.8,
+        alpha=0.5,
+        zorder=2
+    )
+
+# 4. Camps layer on top
+# Option A: boundary only (best visibility)
+camps_within_zmb.boundary.plot(
+    ax=ax,
+    edgecolor='black',
+    linewidth=1.8,
+    linestyle='--',
+    alpha=1.0,
+    zorder=3
+)
+
+# Optional: very light transparent fill for camps
+camps_within_zmb.plot(
+    ax=ax,
+    facecolor='none',   # change to e.g. '#FFD166' if you want a light fill
+    edgecolor='black',
+    linewidth=1.8,
+    linestyle='--',
+    alpha=1.0,
+    zorder=4
+)
+
+# Create legend for splits
+legend_elements = []
+for split_val in splits:
+    legend_elements.append(
+        mpatches.Patch(
+            facecolor=color_map[split_val],
+            edgecolor='white',
+            label=str(split_val),
+            linewidth=0.8
+        )
+    )
+
+# Add no data to legend
+if len(no_data) > 0:
+    legend_elements.append(
+        mpatches.Patch(
+            facecolor='#E8E8E8',
+            edgecolor='white',
+            label='No Data',
+            linewidth=0.8,
+            alpha=0.5
+        )
+    )
+
+# Add camps to legend
+legend_elements.append(
+    Line2D(
+        [0], [0],
+        color='black',
+        lw=1.8,
+        linestyle='--',
+        label='Camps'
+    )
+)
+
+# Legend
+legend = ax.legend(
+    handles=legend_elements,
+    title='Folds / Camps',
+    loc='lower left',
+    frameon=True,
+    fancybox=False,
+    shadow=False,
+    fontsize=11,
+    title_fontsize=13
+)
+
+legend.get_frame().set_facecolor('white')
+legend.get_frame().set_edgecolor('#CCCCCC')
+legend.get_frame().set_linewidth(1.5)
+legend.get_title().set_weight('bold')
+
+# Remove axes
+ax.set_axis_off()
+
+plt.tight_layout(rect=[0, 0, 1, 0.98])
+# Save the figure
+plt.savefig(BASE_DATA_PATH / 'ZMB_classification_map_all_pops.png', dpi=300, bbox_inches='tight', facecolor='white', edgecolor='none')
+plt.savefig(BASE_DATA_PATH / 'ZMB_classification_map_all_pops.svg', format='svg', dpi=300, bbox_inches='tight')
+# Display
+plt.show()
+
+```
+
+```{python}
+dfs = {
+    "A": df_A.copy(),
+    "B": df_B.copy(),
+    "C": df_C.copy(),
+    "D": df_D.copy()
+}
+
+# ---------------------------------------------------
+# 3. Compute socioeconomic_index_0_100
+# ---------------------------------------------------
+def minmax_0_100(x):
+    x = pd.to_numeric(x, errors="coerce")
+    xmin = x.min(skipna=True)
+    xmax = x.max(skipna=True)
+    if pd.isna(xmin) or pd.isna(xmax) or xmax == xmin:
+        return pd.Series(np.nan, index=x.index)
+    return ((x - xmin) / (xmax - xmin)) * 100
+
+for key, df in dfs.items():
+    if "socioeconomic_index_0_100" not in df.columns:
+        if "comscore" in df.columns:
+            df["socioeconomic_index_0_100"] = df["comscore"]#minmax_0_100(df["wealth_score"])
+        else:
+            raise ValueError(
+                f"DataFrame {key} has neither 'socioeconomic_index_0_100' nor 'wealth_score'."
+            )
+    dfs[key] = df
+
+# ---------------------------------------------------
+# 4. Combine into one long dataframe
+# ---------------------------------------------------
+plot_df = pd.concat(
+    [
+        df[["socioeconomic_index_0_100"]].assign(Group=key)
+        for key, df in dfs.items()
+    ],
+    ignore_index=True
+)
+
+plot_df = plot_df.dropna(subset=["socioeconomic_index_0_100"])
+
+# ---------------------------------------------------
+# 5. Summary statistics
+# ---------------------------------------------------
+summary_stats = (
+    plot_df.groupby("Group")["socioeconomic_index_0_100"]
+    .agg(["count", "mean", "std", "min", "median", "max"])
+    .reset_index()
+)
+
+summary_stats
+```
+
+```{python}
+
+groups = ["A", "B", "C", "D"]
+data_list = [
+    plot_df.loc[plot_df["Group"] == g, "socioeconomic_index_0_100"].values
+    for g in groups
+]
+
+split_colors = {
+    "A": '#0072BC',
+    "B": '#00B398',
+    "C": '#EF4A60',
+    "D": '#FAB816'
+}
+
+fig, ax = plt.subplots(figsize=(12, 8), dpi=300)
+fig.patch.set_facecolor("white")
+ax.set_facecolor("white")
+
+parts = ax.violinplot(
+    data_list,
+    positions=range(1, len(groups) + 1),
+    widths=0.8,
+    showmeans=False,
+    showmedians=False,
+    showextrema=False
+)
+
+for i, body in enumerate(parts["bodies"]):
+    g = groups[i]
+    body.set_facecolor(split_colors[g])
+    body.set_edgecolor("none")
+    body.set_alpha(0.25)
+
+box = ax.boxplot(
+    data_list,
+    patch_artist=True,
+    widths=0.28,
+    showfliers=False,
+    medianprops=dict(color="white", linewidth=2),
+    whiskerprops=dict(color="#444444", linewidth=1.2),
+    capprops=dict(color="#444444", linewidth=1.2),
+    boxprops=dict(linewidth=1.2, color="#444444")
+)
+
+for patch, g in zip(box["boxes"], groups):
+    patch.set_facecolor(split_colors[g])
+    patch.set_alpha(0.9)
+
+for i, g in enumerate(groups, start=1):
+    vals = plot_df.loc[plot_df["Group"] == g, "socioeconomic_index_0_100"]
+    mean_val = vals.mean()
+    sd_val = vals.std()
+
+    ax.scatter(i, mean_val, color="black", s=100, marker="D", zorder=4)
+    ax.errorbar(i, mean_val, yerr=sd_val, fmt="none", ecolor="black", elinewidth=2, capsize=6, zorder=3)
+
+ax.set_xticks(range(1, len(groups) + 1))
+ax.set_xticklabels([f"{g}" for g in groups], fontsize=12)
+ax.set_ylabel("Socioeconomic index", fontsize=13)
+#ax.set_title("Socioeconomic Index Distribution by AOI Grid Split", fontsize=15, fontweight="bold")
+ax.grid(axis="y", linestyle="--", alpha=0.3)
+ax.spines["top"].set_visible(False)
+ax.spines["right"].set_visible(False)
+#ax.set_ylim(0, 100)
+
+plt.tight_layout()
+
+plt.savefig(BASE_DATA_PATH / 'ZMB_socioeconomic_all_pops.png', dpi=300, bbox_inches='tight', facecolor='white', edgecolor='none')
+plt.savefig(BASE_DATA_PATH / 'ZMB_socioeconomic_all_pops.svg', format='svg', dpi=300, bbox_inches='tight')
+
+plt.show()
+
+```
+
+```{python}
+
+groups = ["Mayukwayukwa", "Meheba", "Mantapala"]
+
+dfs = {
+    "Mayukwayukwa": wealth_index_zmb_Mayukwayukwa.copy(),
+    "Meheba": wealth_index_zmb_Meheba.copy(),
+    "Mantapala": wealth_index_zmb_Mantapala.copy(),
+    
+}
+for key, df in dfs.items():
+    if "socioeconomic_index_0_100" not in df.columns:
+        if "wealth_score" in df.columns:
+            df["socioeconomic_index_0_100"] = df["comscore"]#minmax_0_100(df["wealth_score"])
+        else:
+            raise ValueError(
+                f"DataFrame {key} has neither 'socioeconomic_index_0_100' nor 'wealth_score'."
+            )
+    dfs[key] = df
+
+plot_df = pd.concat(
+    [
+        df[["socioeconomic_index_0_100"]].assign(Group=key)
+        for key, df in dfs.items()
+    ],
+    ignore_index=True
+)
+
+plot_df = plot_df.dropna(subset=["socioeconomic_index_0_100"])
+
+summary_stats = (
+    plot_df.groupby("Group")["socioeconomic_index_0_100"]
+    .agg(["count", "mean", "std", "min", "median", "max"])
+    .reset_index()
+)
+
+summary_stats
+```
+
+```{python}
+split_colors = {
+    "Mayukwayukwa": '#0072BC',
+    "Meheba": '#00B398',
+    "Mantapala": '#FAB816'
+}
+
+data_list = [
+    plot_df.loc[plot_df["Group"] == g, "socioeconomic_index_0_100"].values
+    for g in groups
+]
+
+fig, ax = plt.subplots(figsize=(12, 8), dpi=300)
+fig.patch.set_facecolor("white")
+ax.set_facecolor("white")
+
+parts = ax.violinplot(
+    data_list,
+    positions=range(1, len(groups) + 1),
+    widths=0.8,
+    showmeans=False,
+    showmedians=False,
+    showextrema=False
+)
+
+for i, body in enumerate(parts["bodies"]):
+    g = groups[i]
+    body.set_facecolor(split_colors[g])
+    body.set_edgecolor("none")
+    body.set_alpha(0.25)
+
+box = ax.boxplot(
+    data_list,
+    patch_artist=True,
+    widths=0.28,
+    showfliers=False,
+    medianprops=dict(color="white", linewidth=2),
+    whiskerprops=dict(color="#444444", linewidth=1.2),
+    capprops=dict(color="#444444", linewidth=1.2),
+    boxprops=dict(linewidth=1.2, color="#444444")
+)
+
+for patch, g in zip(box["boxes"], groups):
+    patch.set_facecolor(split_colors[g])
+    patch.set_alpha(0.9)
+
+for i, g in enumerate(groups, start=1):
+    vals = plot_df.loc[plot_df["Group"] == g, "socioeconomic_index_0_100"]
+    mean_val = vals.mean()
+    sd_val = vals.std()
+
+    ax.scatter(i, mean_val, color="black", s=100, marker="D", zorder=4)
+    ax.errorbar(i, mean_val, yerr=sd_val, fmt="none", ecolor="black", elinewidth=2, capsize=6, zorder=3)
+
+ax.set_xticks(range(1, len(groups) + 1))
+ax.set_xticklabels([f"{g}" for g in groups], fontsize=12)
+ax.set_ylabel("Socioeconomic index", fontsize=13)
+#ax.set_title("Socioeconomic Index Distribution by AOI Grid Split", fontsize=15, fontweight="bold")
+ax.grid(axis="y", linestyle="--", alpha=0.3)
+ax.spines["top"].set_visible(False)
+ax.spines["right"].set_visible(False)
+#ax.set_ylim(0, 100)
+
+plt.tight_layout()
+
+plt.savefig(BASE_DATA_PATH / 'ZMB_socioeconomic_all_pops1.png', dpi=300, bbox_inches='tight', facecolor='white', edgecolor='none')
+plt.savefig(BASE_DATA_PATH / 'ZMB_socioeconomic_all_pops1.svg', format='svg', dpi=300, bbox_inches='tight')
+
+plt.show()
+
+
+```
+
+::: panel-tabset
+### Fold A
+
+```{python}
+#%reset -f
+# Data Augmentation
+# here we obtain n**2 grid cells where n = grid_size parameter specified.
+# create sub-grids for all original grids
+# There are the 210 grids in ZMB
+
+print(f'Number of FDPs in fold A -  {folder_A}: {len(df_A)}')
+print('\n')
+
+fld = "A"
+threshold = OBSERVATION_THRESHOLD  # Use global config
+
+# Setup output directory
+output_dir_grid = Path(BASE_DATA_PATH / f'fds_obs_in_zmb_aoi_grids_fold_{fld}_{VERSION}')
+output_dir_grid.mkdir(exist_ok=True)
+
+# Use GeoPackage (.gpkg) instead of Shapefile to preserve full column names
+geopackage_path = output_dir_grid / f'augmented_grids_{fld}.gpkg'
+# Fallback: also check for legacy shapefile
+shapefile_path = output_dir_grid / f'fds_obs_in_zmb_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_02032026_contains.shp'
+
+# Define the creation function for this fold
+def create_augmented_grids_A():
+    return augment_grids_with_observations(zmb_aoi_grids, df_A, grid_size=num_grids)
+
+# Load or create the data using the helper from utils.py
+fds_obs_in_zmb_aoi_grids_A = load_or_create_geodata(
+    gpkg_path=geopackage_path,
+    shp_path=shapefile_path,
+    create_func=create_augmented_grids_A,
+    force_recreate=FORCE_RECREATE  
+)
+
+
+# Combine original and augmented grids
+zmb_aoi_grids_cbd_A = pd.concat([orig_zmb_aoi_grids_A, fds_obs_in_zmb_aoi_grids_A], ignore_index=True)
+output_dir_grid = Path(output_dir_grid).resolve()
+
+# Save combined data using Parquet (faster, smaller, preserves dtypes)
+save_dataframe(zmb_aoi_grids_cbd_A, output_dir_grid / f'zmb_aug_grids_{fld}_{VERSION}', use_parquet=True)
+save_dataframe(orig_zmb_aoi_grids_A, output_dir_grid / f'zmb_orig_grids_{fld}_{VERSION}', use_parquet=True)
+
+# Filter grids with observations below threshold
+df_distrib = fds_obs_in_zmb_aoi_grids_A.geometry.value_counts()
+df_distrib = df_distrib.to_frame().reset_index().query('count >= @threshold').copy()
+df_aug_n_and_above = pd.merge(df_distrib, fds_obs_in_zmb_aoi_grids_A, on='geometry', how='left')
+zmb_aoi_grids_cbd_A_aug_n_and_above = pd.concat([orig_zmb_aoi_grids_A, df_aug_n_and_above], ignore_index=True)
+
+# Save filtered data
+save_dataframe(
+    zmb_aoi_grids_cbd_A_aug_n_and_above,
+    output_dir_grid / f'zmb_aug_grids_{fld}_thresh{threshold}_{VERSION}',
+    use_parquet=True
+)
+
+# Summary statistics
+data = {
+    "Description": [
+        "Original grids",
+        "Augmented grids",
+        f"Augmented grids with threshold >= {threshold}",
+        "Combined grids",
+        f"Merged (Orig + Aug) with threshold >= {threshold}"
+    ],
+    "Count": [
+        len(orig_zmb_aoi_grids_A.geometry.unique()),
+        len(fds_obs_in_zmb_aoi_grids_A.geometry.unique()),
+        len(df_aug_n_and_above.geometry.unique()),
+        len(zmb_aoi_grids_cbd_A.geometry.unique()),
+        len(zmb_aoi_grids_cbd_A_aug_n_and_above.geometry.unique())
+    ]
+}
+
+summary_df = pd.DataFrame(data)
+logger.info(f"Fold {fld} processing complete")
+summary_df
+
+
+```
+
+#### Original Grid Distribution
+
+```{python}
+
+
+ct = pd.crosstab(
+    
+    orig_zmb_aoi_grids_A['NAME_2'],
+    orig_zmb_aoi_grids_A['pop_groups'],
+    margins=True
+)
+
+ct
+
+```
+
+#### Augmented Grid Distribution
+
+```{python}
+
+zmb_aoi_grids_cbd_A = zmb_aoi_grids_cbd_A.drop_duplicates(subset=['geometry'])
+
+
+ct = pd.crosstab(
+    
+    zmb_aoi_grids_cbd_A['NAME_2'],
+    zmb_aoi_grids_cbd_A['pop_groups'],
+    margins=True
+)
+
+ct
+
+```
+
+### Fold B
+
+```{python}
+
+print(f'Number of FDPs in fold B - {folder_B}: {len(df_B)}')
+print('\n')
+
+fld = "B"
+threshold = OBSERVATION_THRESHOLD  # Use global config
+
+# Setup output directory
+output_dir_grid = Path(BASE_DATA_PATH / f'fds_obs_in_zmb_aoi_grids_fold_{fld}_{VERSION}')
+output_dir_grid.mkdir(exist_ok=True)
+
+# Use GeoPackage (.gpkg) instead of Shapefile to preserve full column names
+geopackage_path = output_dir_grid / f'augmented_grids_{fld}.gpkg'
+# Fallback: also check for legacy shapefile
+shapefile_path = output_dir_grid / f'fds_obs_in_zmb_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_02032026_contains.shp'
+
+# Define the creation function for this fold
+def create_augmented_grids_B():
+    return augment_grids_with_observations(zmb_aoi_grids, df_B, grid_size=num_grids)
+
+# Load or create the data using the helper from utils.py
+fds_obs_in_zmb_aoi_grids_B = load_or_create_geodata(
+    gpkg_path=geopackage_path,
+    shp_path=shapefile_path,
+    create_func=create_augmented_grids_B,
+    force_recreate=FORCE_RECREATE  # Use global config
+)
+
+
+# Combine original and augmented grids
+zmb_aoi_grids_cbd_B = pd.concat([orig_zmb_aoi_grids_B, fds_obs_in_zmb_aoi_grids_B], ignore_index=True)
+output_dir_grid = Path(output_dir_grid).resolve()
+
+# Save combined data using Parquet (faster, smaller, preserves dtypes)
+save_dataframe(zmb_aoi_grids_cbd_B, output_dir_grid / f'zmb_aug_grids_{fld}_{VERSION}', use_parquet=True)
+save_dataframe(orig_zmb_aoi_grids_B, output_dir_grid / f'zmb_orig_grids_{fld}_{VERSION}', use_parquet=True)
+
+# Filter grids with observations below threshold
+df_distrib = fds_obs_in_zmb_aoi_grids_B.geometry.value_counts()
+df_distrib = df_distrib.to_frame().reset_index().query('count >= @threshold').copy()
+df_aug_n_and_above = pd.merge(df_distrib, fds_obs_in_zmb_aoi_grids_B, on='geometry', how='left')
+zmb_aoi_grids_cbd_B_aug_n_and_above = pd.concat([orig_zmb_aoi_grids_B, df_aug_n_and_above], ignore_index=True)
+
+# Save filtered data
+save_dataframe(
+    zmb_aoi_grids_cbd_B_aug_n_and_above,
+    output_dir_grid / f'zmb_aug_grids_{fld}_thresh{threshold}_{VERSION}',
+    use_parquet=True
+)
+
+# Summary statistics
+data = {
+    "Description": [
+        "Original grids",
+        "Augmented grids",
+        f"Augmented grids with threshold >= {threshold}",
+        "Combined grids",
+        f"Merged (Orig + Aug) with threshold >= {threshold}"
+    ],
+    "Count": [
+        len(orig_zmb_aoi_grids_B.geometry.unique()),
+        len(fds_obs_in_zmb_aoi_grids_B.geometry.unique()),
+        len(df_aug_n_and_above.geometry.unique()),
+        len(zmb_aoi_grids_cbd_B.geometry.unique()),
+        len(zmb_aoi_grids_cbd_B_aug_n_and_above.geometry.unique())
+    ]
+}
+
+summary_df = pd.DataFrame(data)
+logger.info(f"Fold {fld} processing complete")
+summary_df
+
+
+```
+
+#### Original Grid Distribution
+
+```{python}
+
+
+ct = pd.crosstab(
+    
+    orig_zmb_aoi_grids_B['NAME_2'],
+    orig_zmb_aoi_grids_B['pop_groups'],
+    margins=True
+)
+
+ct
+
+```
+
+#### Augmented Grid Distribution
+
+```{python}
+
+zmb_aoi_grids_cbd_B = zmb_aoi_grids_cbd_B.drop_duplicates(subset=['geometry'])
+
+
+ct = pd.crosstab(
+    
+    zmb_aoi_grids_cbd_B['NAME_2'],
+    zmb_aoi_grids_cbd_B['pop_groups'],
+    margins=True
+)
+
+ct
+
+```
+
+### Fold C
+
+```{python}
+
+print(f'Number of FDPs in fold C - {folder_C}: {len(df_C)}')
+print('\n')
+
+fld = "C"
+threshold = OBSERVATION_THRESHOLD  # Use global config
+
+# Setup output directory
+output_dir_grid = Path(BASE_DATA_PATH / f'fds_obs_in_zmb_aoi_grids_fold_{fld}_{VERSION}')
+output_dir_grid.mkdir(exist_ok=True)
+
+# Use GeoPackage (.gpkg) instead of Shapefile to preserve full column names
+geopackage_path = output_dir_grid / f'augmented_grids_{fld}.gpkg'
+# Fallback: also check for legacy shapefile
+shapefile_path = output_dir_grid / f'fds_obs_in_zmb_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_02032026_contains.shp'
+
+# Define the creation function for this fold
+def create_augmented_grids_C():
+    return augment_grids_with_observations(zmb_aoi_grids, df_C, grid_size=num_grids)
+
+# Load or create the data using the helper from utils.py
+fds_obs_in_zmb_aoi_grids_C = load_or_create_geodata(
+    gpkg_path=geopackage_path,
+    shp_path=shapefile_path,
+    create_func=create_augmented_grids_C,
+    force_recreate=FORCE_RECREATE  # Use global config
+)
+
+# Combine original and augmented grids
+zmb_aoi_grids_cbd_C = pd.concat([orig_zmb_aoi_grids_C, fds_obs_in_zmb_aoi_grids_C], ignore_index=True)
+output_dir_grid = Path(output_dir_grid).resolve()
+
+# Save combined data using Parquet (faster, smaller, preserves dtypes)
+save_dataframe(zmb_aoi_grids_cbd_C, output_dir_grid / f'zmb_aug_grids_{fld}_{VERSION}', use_parquet=True)
+save_dataframe(orig_zmb_aoi_grids_C, output_dir_grid / f'zmb_orig_grids_{fld}_{VERSION}', use_parquet=True)
+
+# Filter grids with observations below threshold
+df_distrib = fds_obs_in_zmb_aoi_grids_C.geometry.value_counts()
+df_distrib = df_distrib.to_frame().reset_index().query('count >= @threshold').copy()
+df_aug_n_and_above = pd.merge(df_distrib, fds_obs_in_zmb_aoi_grids_C, on='geometry', how='left')
+zmb_aoi_grids_cbd_C_aug_n_and_above = pd.concat([orig_zmb_aoi_grids_C, df_aug_n_and_above], ignore_index=True)
+
+# Save filtered data
+save_dataframe(
+    zmb_aoi_grids_cbd_C_aug_n_and_above,
+    output_dir_grid / f'zmb_aug_grids_{fld}_thresh{threshold}_{VERSION}',
+    use_parquet=True
+)
+
+# Summary statistics
+data = {
+    "Description": [
+        "Original grids",
+        "Augmented grids",
+        f"Augmented grids with threshold >= {threshold}",
+        "Combined grids",
+        f"Merged (Orig + Aug) with threshold >= {threshold}"
+    ],
+    "Count": [
+        len(orig_zmb_aoi_grids_C.geometry.unique()),
+        len(fds_obs_in_zmb_aoi_grids_C.geometry.unique()),
+        len(df_aug_n_and_above.geometry.unique()),
+        len(zmb_aoi_grids_cbd_C.geometry.unique()),
+        len(zmb_aoi_grids_cbd_C_aug_n_and_above.geometry.unique())
+    ]
+}
+
+summary_df = pd.DataFrame(data)
+logger.info(f"Fold {fld} processing complete")
+summary_df
+
+
+```
+
+#### Original Grid Distribution
+
+```{python}
+
+
+ct = pd.crosstab(
+    
+    orig_zmb_aoi_grids_C['NAME_2'],
+    orig_zmb_aoi_grids_C['pop_groups'],
+    margins=True
+)
+
+ct
+
+```
+
+#### Augmented Grid Distribution
+
+```{python}
+
+zmb_aoi_grids_cbd_C = zmb_aoi_grids_cbd_C.drop_duplicates(subset=['geometry'])
+
+
+ct = pd.crosstab(
+    
+    zmb_aoi_grids_cbd_C['NAME_2'],
+    zmb_aoi_grids_cbd_C['pop_groups'],
+    margins=True
+)
+
+ct
+
+```
+
+### Fold D
+
+```{python}
+
+print(f'Number of FDPs in fold D - {folder_D}: {len(df_D)}')
+print('\n')
+
+fld = "D"
+threshold = OBSERVATION_THRESHOLD  # Use global config
+
+# Setup output directory
+output_dir_grid = Path(BASE_DATA_PATH / f'fds_obs_in_zmb_aoi_grids_fold_{fld}_{VERSION}')
+output_dir_grid.mkdir(exist_ok=True)
+
+# Use GeoPackage (.gpkg) instead of Shapefile to preserve full column names
+geopackage_path = output_dir_grid / f'augmented_grids_{fld}.gpkg'
+# Fallback: also check for legacy shapefile
+shapefile_path = output_dir_grid / f'fds_obs_in_zmb_aoi_grids_size_{num_grids}_fld_all_pops_{fld}_02032026_contains.shp'
+
+# Define the creation function for this fold
+def create_augmented_grids_D():
+    return augment_grids_with_observations(zmb_aoi_grids, df_D, grid_size=num_grids)
+
+# Load or create the data using the helper from utils.py
+fds_obs_in_zmb_aoi_grids_D = load_or_create_geodata(
+    gpkg_path=geopackage_path,
+    shp_path=shapefile_path,
+    create_func=create_augmented_grids_D,
+    force_recreate=FORCE_RECREATE  # Use global config
+)
+
+# Combine original and augmented grids
+zmb_aoi_grids_cbd_D = pd.concat([orig_zmb_aoi_grids_D, fds_obs_in_zmb_aoi_grids_D], ignore_index=True)
+output_dir_grid = Path(output_dir_grid).resolve()
+
+# Save combined data using Parquet (faster, smaller, preserves dtypes)
+save_dataframe(zmb_aoi_grids_cbd_D, output_dir_grid / f'zmb_aug_grids_{fld}_{VERSION}', use_parquet=True)
+save_dataframe(orig_zmb_aoi_grids_D, output_dir_grid / f'zmb_orig_grids_{fld}_{VERSION}', use_parquet=True)
+
+# Filter grids with observations below threshold
+df_distrib = fds_obs_in_zmb_aoi_grids_D.geometry.value_counts()
+df_distrib = df_distrib.to_frame().reset_index().query('count >= @threshold').copy()
+df_aug_n_and_above = pd.merge(df_distrib, fds_obs_in_zmb_aoi_grids_D, on='geometry', how='left')
+zmb_aoi_grids_cbd_D_aug_n_and_above = pd.concat([orig_zmb_aoi_grids_D, df_aug_n_and_above], ignore_index=True)
+
+# Save filtered data
+save_dataframe(
+    zmb_aoi_grids_cbd_D_aug_n_and_above,
+    output_dir_grid / f'zmb_aug_grids_{fld}_thresh{threshold}_{VERSION}',
+    use_parquet=True
+)
+
+# Summary statistics
+data = {
+    "Description": [
+        "Original grids",
+        "Augmented grids",
+        f"Augmented grids with threshold >= {threshold}",
+        "Combined grids",
+        f"Merged (Orig + Aug) with threshold >= {threshold}"
+    ],
+    "Count": [
+        len(orig_zmb_aoi_grids_D.geometry.unique()),
+        len(fds_obs_in_zmb_aoi_grids_D.geometry.unique()),
+        len(df_aug_n_and_above.geometry.unique()),
+        len(zmb_aoi_grids_cbd_D.geometry.unique()),
+        len(zmb_aoi_grids_cbd_D_aug_n_and_above.geometry.unique())
+    ]
+}
+
+summary_df = pd.DataFrame(data)
+logger.info(f"Fold {fld} processing complete")
+summary_df
+
+
+```
+
+#### Original Grid Distribution
+
+```{python}
+
+
+ct = pd.crosstab(
+    
+    orig_zmb_aoi_grids_D['NAME_2'],
+    orig_zmb_aoi_grids_D['pop_groups'],
+    margins=True
+)
+
+ct
+
+```
+
+#### Augmented Grid Distribution
+
+```{python}
+
+zmb_aoi_grids_cbd_D = zmb_aoi_grids_cbd_D.drop_duplicates(subset=['geometry'])
+
+
+ct = pd.crosstab(
+    
+    zmb_aoi_grids_cbd_D['NAME_2'],
+    zmb_aoi_grids_cbd_D['pop_groups'],
+    margins=True
+)
+
+ct
+
+```
+:::
+:::::
+::::::::
