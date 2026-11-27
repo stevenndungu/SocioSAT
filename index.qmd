@@ -1,0 +1,115 @@
+---
+title: "SocioSAT"
+subtitle: "Transfer Learning for Socioeconomic Estimation in Forced-Displacement Settings"
+title-block-banner: true
+format:
+  html:
+    theme: [cosmo, custom.scss]
+    page-layout: full
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    embed-resources: false
+    fig-align: center
+    fig-responsive: true
+editor: source
+jupyter: python3
+author:
+  - name: Steven et al.
+date-format: long
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Overview
+
+**SocioSAT** uses Earth observation and machine learning (EO-ML) to produce
+regularly updated, spatially granular **socioeconomic estimates for forcibly
+displaced populations and their host communities**: refugees, internally
+displaced persons (IDPs), returnees and host communities, both inside and
+outside camps.
+
+Household surveys such as UNHCR's **Forced Displacement Survey (FDS)** and
+**Results Monitoring Survey (RMS)** give essential benchmarks on living
+conditions. They are costly, though, and are repeated only every few years (2-5 years).
+Conditions can change sharply between rounds, from new arrivals, returns,
+conflict spillovers, climate shocks or shifts in humanitarian assistance. The
+2023 South Sudan FDS, for example, coincided with the April 2023 Sudan crisis.
+SocioSAT asks whether model-based estimates from satellite imagery can fill
+these spatial and temporal gaps between survey rounds.
+
+The project is supported by the **World Bank–UNHCR Joint Data Center on Forced
+Displacement**. For more details, see the UNHCR data spotlight
+[*From Space to Settlement*](https://dataviz.unhcr.org/product-gallery/2026/09/from-space-to-settlement/)
+and in the preprint
+[*Transfer Learning for Socioeconomic Estimation in Forced-Displacement Settings*](https://arxiv.org/abs/2609.15773)
+(Pre-print, 2026).
+
+## The challenges it addresses
+
+1. **Population representation.** Existing EO-ML poverty models are built
+   and evaluated mostly on nationally representative surveys (DHS, censuses)
+   that represent the general population, not displaced people.
+2. **Transferability.** Displacement settings show a strong *domain shift*.
+   Settlement morphology and the link between visible infrastructure and
+   welfare can differ a lot from general populations.
+3. **Operational use.** Between survey rounds, humanitarian actors need timely
+   evidence to decide where to allocate resources and field verification.
+
+## Approach
+
+SocioSAT adapts a **multimodal spatiotemporal vision transformer** that was
+pretrained on Demographic and Health
+Surveys (DHS) across 36 African countries (1990–2020). It is fine-tuned to
+forced-displacement and host-community settings in South Sudan, Cameroon and Zambia.
+
+- **Target:** a 0–100 socioeconomic index built with the standardised FDS
+  principal-component methodology (building on the DHS Wealth Index and the
+  International Wealth Index). It covers asset ownership, housing quality,
+  access to basic services, food security and land. A parallel index
+  harmonises RMS data with the FDS.
+- **Transfer learning:** partial fine-tuning. The patch embeddings and early
+  spatial-transformer layers stay frozen. The later spatial layers, the
+  temporal transformer, the auxiliary-feature components and the regression
+  head are fine-tuned on FDS/RMS data.
+
+
+```{mermaid}
+flowchart LR
+  A["DHS pretraining<br/>~1.2M households, 36 countries"] --> B["Spatiotemporal<br/>vision transformer"]
+  S["FDS + RMS surveys<br/>(South Sudan, Cameroon, Zambia)"] --> I["Socioeconomic index<br/>(0–100, PCA)"]
+  E["Landsat + VIIRS +<br/>building footprints"] --> G["6.72 km grid cells"]
+  I --> G
+  B --> F["Partial fine-tuning"]
+  G --> F
+  F --> V["Spatially blocked<br/>validation"]
+  V --> M["Hindcasting &<br/>nowcasting maps"]
+```
+
+## Data
+
+| Source | Description | Role |
+|---|---|---|
+| UNHCR Forced Displacement Survey | South Sudan 2023, Cameroon 2024, Zambia 2025 | Socioeconomic labels |
+| UNHCR Results Monitoring Survey | South Sudan 2024 (IDPs, refugee returnees) | Extra labels |
+| Demographic and Health Surveys | DHS surveys, 36 African countries | Pretraining |
+| Landsat imagery | Surface reflectance | Primary imagery time series |
+| VIIRS Day/Night Band | Night-time radiance | Electrification, economic activity |
+| Open Buildings V3 (2023) | Building presence, height, count | Settlement morphology |
+
+Household locations are aggregated to fixed 6.72 km × 6.72 km grid cells,
+with at least five households per cell.
+
+## Limitations and next steps
+
+The estimates **signal where conditions may be changing**. They do not
+directly observe household-level change, and they should be read alongside
+survey findings, contextual evidence and field verification, not as official
+poverty statistics. Validation is spatially blocked but only partly
+temporally blocked. Future FDS/RMS rounds, Harmonized Landsat Sentinel-2
+(HLS) imagery and higher-resolution data will strengthen the temporal
+validation. 
+

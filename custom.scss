@@ -1,0 +1,123 @@
+/*-- scss:defaults --*/
+
+// UNHCR Brand Colors
+$primary: #0072BC;
+$secondary: #00B398;
+$success: #00B398;
+$info: #338EC9;
+$warning: #FAEB00;
+$danger: #EF4A60;
+
+// Typography
+$font-family-sans-serif: "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+$headings-font-weight: 600;
+
+// TOC styling
+$toc-color: $primary;
+$toc-font-size: 0.9rem;
+
+/*-- scss:rules --*/
+
+// Title block styling
+.quarto-title-banner {
+  background: linear-gradient(135deg, $primary 0%, darken($primary, 15%) 100%);
+}
+
+// TOC improvements
+#TOC {
+  border-left: 3px solid $primary;
+  padding-left: 1rem;
+
+  a {
+    color: #333;
+    text-decoration: none;
+
+    &:hover {
+      color: $primary;
+    }
+
+    &.active {
+      color: $primary;
+      font-weight: 600;
+    }
+  }
+}
+
+// Section numbering styling
+.header-section-number {
+  color: $primary;
+  font-weight: 700;
+  margin-right: 0.5rem;
+}
+
+// Table styling
+table {
+  margin-top: 1rem;
+  margin-bottom: 1rem;
+
+  thead {
+    background-color: lighten($primary, 45%);
+
+    th {
+      border-bottom: 2px solid $primary;
+    }
+  }
+}
+
+// Callout styling improvements
+.callout-important {
+  border-left-color: $danger;
+}
+
+.callout-tip {
+  border-left-color: $secondary;
+}
+
+.callout-note {
+  border-left-color: $info;
+}
+
+// Figure captions
+.figure-caption {
+  font-style: italic;
+  color: #666;
+  margin-top: 0.5rem;
+}
+
+// Panel tabset styling
+.panel-tabset {
+  .nav-tabs {
+    border-bottom: 2px solid $primary;
+
+    .nav-link {
+      color: #666;
+
+      &:hover {
+        color: $primary;
+        border-color: transparent;
+      }
+
+      &.active {
+        color: $primary;
+        border-color: $primary $primary white;
+        font-weight: 600;
+      }
+    }
+  }
+}
+
+// Code block styling
+pre {
+  background-color: #f8f9fa;
+  border: 1px solid #e9ecef;
+  border-radius: 4px;
+}
+
+// Methodology box
+.methodology-box {
+  background-color: #f8f9fa;
+  border-left: 4px solid $primary;
+  padding: 1rem 1.5rem;
+  margin: 1.5rem 0;
+  border-radius: 0 4px 4px 0;
+}

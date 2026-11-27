@@ -16,3 +16,23 @@ _site/
 # counterproductive to check this file into the repository.
 # Details at https://github.com/github/pages-gem/issues/768
 Gemfile.lock
+
+# Quarto
+/.quarto/
+_freeze/
+index_files/
+index.html
+*_files/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.env
+
+# OS / Google Drive
+desktop.ini
+Thumbs.db
+.DS_Store
