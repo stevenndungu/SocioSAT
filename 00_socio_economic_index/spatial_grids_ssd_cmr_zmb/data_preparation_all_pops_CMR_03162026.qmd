@@ -62,8 +62,8 @@ FORCE_RECREATE = False
 VERSION = "v1_04162026"
 
 # Grid augmentation parameters
-NUM_GRIDS = 100
-OBSERVATION_THRESHOLD = 2  # Minimum observations per grid to include
+NUM_GRIDS = 30
+OBSERVATION_THRESHOLD = 5  # Minimum observations per grid to include
 
 # Cross-validation fold configuration
 

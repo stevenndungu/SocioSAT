@@ -309,7 +309,7 @@ df_all['split'] = np.where(df_all['NAME_3'].isin(folder_A), 'A',
                                         np.where(df_all['NAME_3'].isin(folder_D), 'D', 'E'))))
 
 ssd_aoi_grids = combined_fds_rms_dt[['grid_id', 'geometry']]
-num_grids = 5
+num_grids = 30
 orig_ssd_aoi_grids_A = (
     gpd.sjoin(ssd_aoi_grids, df_A, how='inner', predicate='contains')
    )

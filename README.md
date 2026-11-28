@@ -10,5 +10,3 @@ Household surveys such as UNHCR's Forced Displacement Survey give vital evidence
 
 - UNHCR data spotlight: [From Space to Settlement](https://dataviz.unhcr.org/product-gallery/2026/09/from-space-to-settlement/)
 - Preprint: [Transfer Learning for Socioeconomic Estimation in Forced-Displacement Settings](https://dataviz.unhcr.org/download/Transfer-Learning-for-Socioeconomic-Estimation-in-Forced-displaced-Settings-preprint.pdf)
-
-
