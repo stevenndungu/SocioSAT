@@ -1,0 +1,12 @@
+# pip install -r requirements.txt
+earthengine-api
+geemap
+google-cloud-storage
+tqdm
+gsutil
+gcloud
+retry
+fastapi
+shapely
+geopandas
+rasterio
