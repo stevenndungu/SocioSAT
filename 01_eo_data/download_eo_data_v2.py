@@ -92,7 +92,7 @@ NL_FORMAT = 'nightlight;float32;bands=radiance,cf_cvg;unobserved=0;format=3'
 service_account = 'ee-xxxx.iam.gserviceaccount.com'
 key_file = os.environ.get('SOCIOSAT_EE_KEY_FILE', "/dbfs/mnt/.../xxxx.json")
 credentials = ee.ServiceAccountCredentials(service_account, key_file)
-ee.Initialize(credentials, project=os.environ.get('SOCIOSAT_EE_PROJECT', 'rare-deployment-xxxx-a2'))
+ee.Initialize(credentials, project=os.environ.get('SOCIOSAT_EE_PROJECT', 'rare-deployment-xxxxx-xx'))
 print('Earth Engine authenticated!')
 
 
