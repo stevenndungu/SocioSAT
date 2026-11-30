@@ -8,9 +8,8 @@ pkgs <- c(
   "psych", "factoextra", "mice", "fastDummies", "gridExtra", "unhcrthemes",
   "GPArotation", "Hmisc", "gt", "webshot2",  "tidyverse",
   "kableExtra",  "corrplot",  "naniar",  "VIM",  "car",  "rstatix",  "ggpubr",
-  "broom",  "effectsize",  "scales",  "patchwork",  "gt",  "gtsummary",  "modelsummary"
-)
-# Install missing packages and load all packages
+  "broom",  "effectsize",  "scales",  "patchwork",  "gt",  "gtsummary",  "modelsummary")
+# Install and/or load all packages
 invisible(lapply(pkgs, function(pkg) {
   if (!require(pkg, character.only = TRUE, quietly = TRUE)) {
     install.packages(pkg, dependencies = TRUE)
