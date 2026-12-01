@@ -1,0 +1,966 @@
+---
+title: "SocioSAT South Sudan — Country brief analysis workflow"
+title-block-banner: true
+format:
+  html:
+    theme: [cosmo, custom.scss]
+    page-layout: full
+    toc: false
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    embed-resources: false
+    fig-align: center
+    fig-responsive: true
+editor: source
+jupyter: python3
+author:
+  - name: Steven et al.
+    affiliation: UNHCR
+date-format: long
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# SocioSAT South Sudan analysis workflow - country brief
+
+This country brief builds directly on the broader [SocioSAT project](https://www.unhcr.org/what-we-do/data-and-publications/data-and-statistics/project-transfer-learning-socioeconomic-data), which develops satellite-based approaches for estimating socioeconomic conditions in displacement settings. For the underlying methodology and validation evidence, see the [Ndung’u et al. (2026) preprint](https://arxiv.org/abs/2609.15773). The brief extends this work by applying the approach to South Sudan and translating the modelled results into a concise, country-level operational view for UNHCR teams and partners. For a higher-level overview of the South Sudan results, see the [Data Spotlight: From Space to Settlement](https://dataviz.unhcr.org/product-gallery/2026/09/from-space-to-settlement/).
+
+
+
+```{python}
+
+# conda env list
+#$Env:QUARTO_PYTHON = "C:\Users\NDUNGUST\AppData\Local\miniconda3\envs\tlsed\python.exe"
+from utils import *
+
+pd.set_option("display.max_columns", 100)
+pd.set_option("display.width", 140)
+
+
+```
+
+
+## 1. Grid-level predictions - preview
+
+::: {.callout-note appearance="simple"}
+**Analysis scope.** The prediction file contains repeated grid-level estimates of the same socioeconomic index over time. These are modelled area-level estimates, not repeated observations of the same households.
+:::
+
+
+Each row is a prediction grid with: 
+
+    - A polygon geometry, 
+
+    - Annual SEI point estimates, 
+
+    - Lower and upper prediction bounds.
+
+```{python}
+pred = pd.read_csv(PREDICTIONS_FILE)
+
+years_detected = detect_years(pred.columns)
+print("Prediction years:", years_detected)
+
+required_prediction_columns = [
+    column
+    for year in years_detected
+    for column in (f"sei_{year}", f"pred_lower_{year}", f"pred_upper_{year}")
+]
+
+missing = [c for c in ["id_admin", "geometry", *required_prediction_columns] if c not in pred.columns]
+if missing:
+    raise ValueError(f"Missing required columns: {missing}")
+
+grid = gpd.GeoDataFrame(
+    pred.copy(),
+    geometry=pred["geometry"].map(wkt.loads),
+    crs="EPSG:4326",
+)
+
+grid[['NAME_1', 'NAME_2', 'NAME_3', 'geometry', 'pred_lower_2023', 'sei_2023', 'pred_upper_2023', 'pred_lower_2024','sei_2024', 'pred_upper_2024', 'pred_lower_2025', 'sei_2025', 'pred_upper_2025', 'pred_lower_2026', 'sei_2026', 'pred_upper_2026']].head()
+```
+
+```{python}
+#  Load Admin-3 boundaries and define the analytical footprint
+# Fix the Admin-3 names 
+# `Unknown_1 to Ruweng`
+# `Rank to Renk`
+
+admin3 = gpd.read_file(ADMIN3_FILE)[
+    ["GID_3", "NAME_1", "NAME_2", "NAME_3", "geometry"]
+].copy()
+
+admin3["geometry"] = admin3.geometry.make_valid()
+
+requested_lookup = {
+    normalise_admin_name(name): name
+    for name in COVERED_ADMIN3_RAW
+}
+
+admin3["_admin3_key"] = admin3["NAME_3"].map(normalise_admin_name)
+admin3["in_sample_coverage"] = admin3["_admin3_key"].isin(requested_lookup)
+admin3["coverage_status"] = np.where(
+    admin3["in_sample_coverage"],
+    "RMS/FDS sample area",
+    "No RMS/FDS sample data",
+)
+admin3 = admin3.drop(columns="_admin3_key")
+
+# Apply the corrected names after coverage matching.
+admin3["NAME_3"] = admin3["NAME_3"].replace(ADMIN_NAME_FIXES)
+
+# admin3.loc[admin3["in_sample_coverage"], ["GID_3", "NAME_3"]].sort_values("NAME_3").head()
+
+# Load and filter UNHCR camp polygons
+
+camps = gpd.read_file(CAMPS_FILE)
+
+# Keep South Sudan sites only.
+camps = camps.loc[
+    camps["site_code"].astype(str).str.startswith("SSD", na=False),
+    ["name", "site_code", "geometry"],
+].copy()
+
+camps = camps.rename(columns={"name": "camp_name", "site_code": "camp_code"})
+camps = camps.loc[camps.geometry.notna() & ~camps.geometry.is_empty].copy()
+camps["geometry"] = camps.geometry.make_valid()
+camps = camps.to_crs("EPSG:4326")
+
+#print(f"South Sudan camp polygons: {len(camps):,}")
+# camps[["camp_name", "camp_code"]].sort_values("camp_name")
+```
+
+
+## 2. Camp-intersecting grids and non-camp grids
+
+
+Two spatial operations are used:
+
+1.  The **centroid** of each prediction grid is assigned to one eligible Admin-3 polygon.
+2.  The **full grid polygon** is then tested against UNHCR camp polygons.
+
+This keeps Admin-3 assignment mutually exclusive while preserving the original camp-intersection definition.
+
+
+
+
+
+## 3. Grid-level standard errors
+
+::: {.callout-note appearance="simple"}
+**Uncertainty.** The standard errors below are recovered from the model prediction intervals. They represent model-prediction uncertainty only and do not capture all sources of uncertainty in the underlying survey, imagery, or spatial assignment.
+:::
+
+
+These standard errors are used only to propagate model-prediction uncertainty.
+
+
+## 4. Aggregate to Admin-3
+
+::: {.callout-note appearance="simple"}
+**Aggregation choice.** Admin-3 estimates are simple, means of assigned prediction grids. The arithmetic mean is used because the SEI is a composite index, not a population-weighted quantity. The standard error of the mean is propagated from the grid-level standard errors.
+:::
+
+```{python}
+assigned_grid, grid_camp_hits = assign_grids_to_admin3_and_camps(grid, admin3, camps)
+
+for year in YEARS:
+    assigned_grid[f"se_{year}"] = prediction_se(assigned_grid, year)
+
+
+noncamp_rows = []
+
+for (gid, name1, name2, name3, ), group in assigned_grid.groupby(
+    ["GID_3", "NAME_1", "NAME_2", "NAME_3",], observed=True,):
+
+    values = aggregate_noncamp_prediction_group(
+        group,
+        years=YEARS,
+    )
+
+    # Skip Admin-3 units with no non-camp grids
+    if values["grid_count"] == 0:
+        continue
+
+    values.update(
+        {
+            "GID_3": gid,
+            "NAME_1": name1,
+            "NAME_2": name2,
+            "NAME_3": name3,
+        }
+    )
+
+    noncamp_rows.append(values)
+
+
+noncamp_admin3 = pd.DataFrame(
+    noncamp_rows
+)
+
+noncamp_admin3 = add_change_metrics(
+    noncamp_admin3,
+    ALL_PAIRS,
+)
+
+noncamp_admin3[
+    [
+        "NAME_3",
+        "grid_count",
+        "sei_2023",
+        "sei_2024",
+        "sei_2025",
+        "sei_2026",
+        "change_2023_2024",
+        "change_2024_2025",
+        "change_2025_2026",
+        "change_2023_2026",
+    ]
+].sort_values(
+    "change_2023_2026"
+)
+
+```
+
+
+```{python}
+
+camp_grid = grid_camp_hits.merge(
+    assigned_grid.drop(
+        columns=[
+            "geometry",
+            "camp_names",
+            "area_type",
+        ],
+        errors="ignore",
+    ),
+    on=[
+        "_grid_index",
+        "GID_3",
+        "NAME_1",
+        "NAME_2",
+        "NAME_3",
+    ],
+    how="left",
+    validate="many_to_one",
+)
+
+camp_grid[
+    [
+        "_grid_index",
+        "camp_name",
+        "camp_code",
+        "NAME_3",
+        "sei_2023",
+        "sei_2024",
+        "sei_2025",
+        "sei_2026",
+    ]
+].head()
+```
+
+
+```{python}
+camp_rows = []
+
+for camp_name, group in camp_grid.groupby(
+    "camp_name",
+    observed=True,
+):
+    values = aggregate_camp_prediction_group(
+        group,
+        camp_name=camp_name,
+        years=YEARS,
+    )
+
+    camp_rows.append(values)
+
+
+camp_summary = pd.DataFrame(camp_rows)
+
+
+# Add absolute SEI-point changes only
+camp_summary = add_camp_absolute_changes(
+    camp_summary,
+    ALL_PAIRS,
+)
+
+
+# Rank by cumulative 2023–2026 change
+camp_summary = (
+    camp_summary
+    .sort_values("change_2023_2026")
+    .reset_index(drop=True)
+)
+
+
+camp_summary[
+    [
+        "camp_name",
+        "NAME_3",
+        "grid_count",
+        "sei_2023",
+        "sei_2024",
+        "sei_2025",
+        "sei_2026",
+        "change_2023_2024",
+        "change_2024_2025",
+        "change_2025_2026",
+        "change_2023_2026",
+    ]
+]
+```
+
+```{python}
+
+# The source data contain prediction intervals. 
+#  For a 95% interval:
+
+# $$ SE_i =\frac{Upper_i - Lower_i}{2z\_{0.975}} $$
+
+# For an Admin-3 with (n) grids:
+
+# $$ \bar{SEI}\_{a,t} = \frac{1}{n}\sum*i SEI*{i,t} $$
+
+# The standard error of the mean is propagated as:
+
+# $$ SE(\bar{SEI}_{a,t}) = \frac{\sqrt{\sum_i SE_i^2}}{n} $$
+
+
+# This assumes independent grid-level prediction errors.
+
+# for year in YEARS:
+#     assigned_grid[f"se_{year}"] = prediction_se(assigned_grid, year)
+
+
+# admin3_rows = []
+# for gid, group in assigned_grid.groupby("GID_3", observed=True):
+#     values = aggregate_prediction_group(group)
+#     values["GID_3"] = gid
+#     values["NAME_1"] = group["NAME_1"].iloc[0]
+#     values["NAME_2"] = group["NAME_2"].iloc[0]
+#     values["NAME_3"] = group["NAME_3"].iloc[0]
+#     admin3_rows.append(values)
+
+# admin3_aggregated = pd.DataFrame(admin3_rows)
+
+# admin3_summary = admin3.merge(
+#     admin3_aggregated.drop(columns=["NAME_1", "NAME_2", "NAME_3"]),
+#     on="GID_3",
+#     how="left",
+# )
+
+# admin3_summary["grid_count"] = admin3_summary["grid_count"].fillna(0).astype(int)
+# admin3_summary["camp_grid_count"] = admin3_summary["camp_grid_count"].fillna(0).astype(int)
+# admin3_summary["noncamp_grid_count"] = admin3_summary["noncamp_grid_count"].fillna(0).astype(int)
+# admin3_summary["camp_names"] = admin3_summary["camp_names"].fillna("")
+# admin3_summary["has_grid_data"] = (
+#     admin3_summary["in_sample_coverage"] & (admin3_summary["grid_count"] > 0)
+# )
+
+
+
+# admin3_summary[admin3_summary['in_sample_coverage']][['NAME_1', 'NAME_2', 'NAME_3', 'geometry', 'in_sample_coverage', 'coverage_status', 'grid_count', 'camp_grid_count', 'noncamp_grid_count', 'camp_names', 'sei_2023', 'se_2023',  'sei_2024', 'se_2024', 'sei_2025', 'se_2025',  'sei_2026', 'se_2026', 'has_grid_data']].head()
+```
+
+
+
+
+## 5. Absolute and percentage change with propagated uncertainty
+
+::: {.callout-note appearance="simple"}
+**Reading change.** Absolute SEI-point change is the primary quantity for ranking locations. Percentage change is retained as a relative-to-baseline descriptor of the composite index; it should not be interpreted as an equivalent percentage change in income, consumption, or poverty.
+:::
+
+
+-   **Absolute change:** $(SEI\_{end} - SEI\_{start})$
+
+```{python}
+# admin3_summary = add_change_metrics(
+#     admin3_summary,
+#     ALL_PAIRS,
+#     valid_mask=admin3_summary["has_grid_data"],
+# )
+
+# # Grid-level change metrics use the recovered grid-level SEs.
+# assigned_grid = add_change_metrics(
+#     assigned_grid,
+#     ALL_PAIRS,
+# )
+
+# admin3_summary.loc[
+#     admin3_summary["has_grid_data"],
+#     ["NAME_3", "change_2023_2026"]
+# ].sort_values("change_2023_2026").head()
+```
+
+## 6. Camp-intersecting and non-camp Admin-3 strata
+
+::: {.callout-note appearance="simple"}
+**Camp/non-camp comparison.** These are spatial strata, not formal population categories. Camp-intersecting results should be interpreted cautiously because several Admin-3 units contain only one or a few camp-intersecting grids.
+:::
+
+
+Within each Admin-3, grids are aggregated separately for: - camp-intersecting areas; - non-camp areas.
+
+This is the table used for the ranking plots.
+
+```{python}
+stratum_rows = []
+
+for (gid, name1, name2, name3, camp_flag), group in assigned_grid.groupby(
+    ["GID_3", "NAME_1", "NAME_2", "NAME_3", "camp_intersect"],
+    observed=True,
+):
+    values = aggregate_prediction_group(group)
+    values.update({
+        "GID_3": gid,
+        "NAME_1": name1,
+        "NAME_2": name2,
+        "NAME_3": name3,
+        "camp_intersect": bool(camp_flag),
+        "area_type": "Camp-intersecting" if camp_flag else "Non-camp",
+    })
+    stratum_rows.append(values)
+
+stratum_admin3 = pd.DataFrame(stratum_rows)
+
+stratum_admin3 = add_change_metrics(
+    stratum_admin3,
+    ALL_PAIRS,
+)
+
+stratum_admin3[
+    ["NAME_3", "area_type", "grid_count", "change_2023_2026", "pct_change_2023_2026"]
+].head()
+```
+
+## 7. Key analytical summaries
+
+::: {.callout-tip appearance="simple"}
+**What to look for.** The summaries distinguish three operationally useful signals: broad change across the analytical footprint, locations with persistent decline, and places moving differently from the latest overall trend.
+:::
+
+
+```{python}
+covered = admin3_summary.loc[admin3_summary["has_grid_data"]].copy()
+
+summary_rows = []
+for start, end in ANNUAL_PAIRS + [CUMULATIVE_PAIR]:
+    suffix = pair_name(start, end)
+    summary_rows.append({
+        "period": f"{start}–{end}",
+        "median_absolute_change": covered[f"change_{suffix}"].median(),
+        "median_percentage_change": covered[f"pct_change_{suffix}"].median(),
+        "admin3_declining": int((covered[f"change_{suffix}"] < 0).sum()),
+        "admin3_improving": int((covered[f"change_{suffix}"] > 0).sum()),
+    })
+
+period_summary = pd.DataFrame(summary_rows)
+period_summary
+```
+
+```{python}
+# Persistence and latest-period signals
+annual_declines = pd.concat(
+    [
+        covered[f"change_{start}_{end}"].lt(0)
+        for start, end in ANNUAL_PAIRS
+    ],
+    axis=1,
+)
+
+persistent_decline = annual_declines.all(axis=1)
+
+print(f"Covered Admin-3 units: {len(covered)}")
+print(f"Declined in every annual interval: {int(persistent_decline.sum())}")
+print(
+    "Improved in 2025–2026:",
+    int((covered["change_2025_2026"] > 0).sum()),
+)
+print(
+    "Still below 2023 in 2026:",
+    int((covered["change_2023_2026"] < 0).sum()),
+)
+```
+
+```{python}
+# Top cumulative absolute declines by Admin-3 (overall)
+top_admin3_absolute = (
+    covered[
+        ["NAME_3", "grid_count", "sei_2023", "sei_2026",
+         "change_2023_2026", "pct_change_2023_2026"]
+    ]
+    .sort_values("change_2023_2026")
+    .head()
+)
+
+top_admin3_absolute
+```
+
+```{python}
+# Top cumulative absolute declines by spatial stratum
+camp_rank = (
+    stratum_admin3.loc[stratum_admin3["camp_intersect"]]
+    .sort_values("change_2023_2026")
+    .head()
+)
+
+noncamp_rank = (
+    stratum_admin3.loc[~stratum_admin3["camp_intersect"]]
+    .sort_values("change_2023_2026")
+    .head()
+)
+
+print("Camp-intersecting")
+display(camp_rank[["NAME_3", "grid_count", "change_2023_2026", "pct_change_2023_2026"]])
+
+print("Non-camp")
+display(noncamp_rank[["NAME_3", "grid_count", "change_2023_2026", "pct_change_2023_2026"]])
+```
+
+## 8. Change maps
+
+::: {.callout-note appearance="simple"}
+**Map interpretation.** The maps show change only for FDS/RMS-covered Admin-3 areas. Hatched areas are outside the analytical footprint and should not be interpreted as having stable or missing socioeconomic conditions.
+:::
+
+
+The default maps reproduce the existing **percentage-change** view because the maps are designed to compare relative year-to-year spatial change.
+
+
+```{python}
+
+
+fig = plot_change_maps(admin3_summary, metric="percentage")
+save_figure(fig, "admin3_change_maps")
+plt.show()
+```
+
+## 9. Absolute-change rankings
+
+::: {.callout-tip appearance="simple"}
+**Ranking interpretation.** Locations are ordered by cumulative SEI-point loss from 2023 to 2026. The bars therefore answer a different question from percentage-change rankings: which areas lost the most index points in absolute terms?
+:::
+
+
+The rankings below use **absolute SEI-point change**.
+.
+
+```{python}
+
+
+fig = plot_absolute_rankings(
+    stratum_admin3,
+    top_n=10,
+)
+
+save_figure(
+    fig,
+    "absolute_decline_rankings",
+)
+
+plt.show()
+```
+
+## 10. Camp-intersecting vs non-camp annual trajectory
+
+::: {.callout-note appearance="simple"}
+**Trajectory view.** The lines compare average modelled conditions across the two spatial strata. They are useful for showing direction and relative separation over time, but should not be read as direct household-level panel trajectories.
+:::
+
+
+```{python}
+fig, ax = plt.subplots(
+    figsize=(8, 6),
+    facecolor="white",
+)
+
+all_means = []
+
+for flag, label, colour, marker in [
+    (True, "Camp-intersecting", UNHCR_DEEP, "o"),
+    (False, "Non-camp", UNHCR_BLUE, "s"),
+]:
+    mean, _, _ = overall_mean_with_ci(
+        assigned_grid,
+        YEARS,
+        camp_flag=flag,
+    )
+
+    ax.plot(
+        YEARS,
+        mean,
+        marker=marker,
+        markersize=6,
+        linewidth=2.2,
+        color=colour,
+        label=label,
+    )
+
+    all_means.extend(mean)
+
+style_axis(
+    ax,
+    grid_axis="both",
+)
+
+ymax = np.ceil(max(all_means) / 2) * 2
+
+ax.set_ylim(
+    0,
+    ymax,
+)
+
+ax.set_yticks(
+    np.arange(0, ymax + 0.1, 2),
+)
+
+ax.set_xticks(
+    YEARS,
+)
+
+# Axis labels
+ax.set_xlabel(
+    "Year",
+    fontsize=11,
+)
+
+ax.set_ylabel(
+    "Mean socioeconomic index",
+    fontsize=11,
+)
+
+# Tick labels
+ax.tick_params(
+    axis="both",
+    labelsize=11,
+)
+
+# Title
+ax.set_title(
+    "Modelled socioeconomic trajectories in camp-intersecting and non-camp areas, 2023–2026",
+    loc="left",
+    fontsize=12,
+    fontweight="bold",
+    color=UNHCR_NAVY,
+    pad=12,
+)
+
+# Legend
+ax.legend(
+    frameon=False,
+    fontsize=11,
+)
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "camp_noncamp_trajectory",
+)
+
+plt.show()
+```
+
+## 11. Distribution of modelled socioeconomic conditions
+
+::: {.callout-tip appearance="simple"}
+**Distribution view.** A leftward shift in the density indicates that a larger share of mapped grids is concentrated at lower SEI values. This complements the mean trajectory by showing whether change is broad-based or driven by a smaller part of the distribution.
+:::
+
+
+The density curves provide a direct view of how the **full grid-level SEI distribution** shifts over time.
+
+All years use the same x-axis range.
+
+```{python}
+#assigned_grid1 = assigned_grid.drop(columns=['pred_lower_2026', 'sei_2026', 'pred_upper_2026'])
+
+fig = plot_sei_density(assigned_grid, years=[2023, 2024, 2025, 2026], title="Distribution of modelled socioeconomic conditions, 2023–2026")
+save_figure(fig, "sei_density_2023_2026")
+plt.show()
+```
+
+**Complementary 2026 view.** The density figure above focuses on the 2023–2025 downward shift. The grouped bars below retain 2026 to show the latest modelled mean for camp/camp-adjacent and non-camp areas alongside the earlier years.
+
+```{python}
+# fig = plot_sei_density(assigned_grid, years=[2023, 2024, 2025, 2026], title="Distribution of modelled socioeconomic conditions, 2023–2026")
+# save_figure(fig, "sei_density_2023_2026")
+# plt.show()
+
+
+fig = plot_sei_camp_noncamp_bars(
+    assigned_grid,
+    years=[2023, 2024, 2025, 2026],
+)
+
+save_figure(
+    fig,
+    "camp_noncamp_mean_sei_2023_2026",
+)
+
+plt.show()
+```
+
+
+
+```{python}
+admin3_export_columns = [
+    "GID_3", "NAME_1", "NAME_2", "NAME_3",
+    "in_sample_coverage", "has_grid_data",
+    "grid_count", "camp_grid_count", "noncamp_grid_count",
+    "sei_2023", "sei_2024", "sei_2025", "sei_2026",
+    "change_2023_2024", "change_2024_2025", "change_2025_2026",
+    "change_2023_2026",
+    "pct_change_2023_2024", "pct_change_2024_2025",
+    "pct_change_2025_2026", "pct_change_2023_2026",
+]
+
+admin3_summary.drop(columns="geometry").to_csv(
+    TABLE_DIR / "admin3_summary.csv",
+    index=False,
+)
+
+stratum_admin3.to_csv(
+    TABLE_DIR / "admin3_camp_noncamp_summary.csv",
+    index=False,
+)
+
+assigned_grid.drop(columns="geometry").to_csv(
+    TABLE_DIR / "grid_change_analysis.csv",
+    index=False,
+)
+
+period_summary.to_csv(
+    TABLE_DIR / "period_summary.csv",
+    index=False,
+)
+
+
+```
+
+
+```{python}
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+# -------------------------------------------------------------
+# Camps to inspect
+# -------------------------------------------------------------
+camp_pair_names = [
+    "Gendrassa",
+    "Yusuf Batil",
+]
+
+# Work in projected CRS
+camp_pair = (
+    camps.loc[
+        camps["camp_name"].isin(camp_pair_names)
+    ]
+    .to_crs(ASSIGNMENT_CRS)
+    .copy()
+)
+
+grid_plot = (
+    assigned_grid
+    .to_crs(ASSIGNMENT_CRS)
+    .copy()
+)
+
+
+# -------------------------------------------------------------
+# Get each camp geometry
+# -------------------------------------------------------------
+gendrassa_geom = (
+    camp_pair.loc[
+        camp_pair["camp_name"] == "Gendrassa",
+        "geometry",
+    ]
+    .union_all()
+)
+
+yusuf_geom = (
+    camp_pair.loc[
+        camp_pair["camp_name"] == "Yusuf Batil",
+        "geometry",
+    ]
+    .union_all()
+)
+
+
+# -------------------------------------------------------------
+# Identify grids intersecting each camp
+# -------------------------------------------------------------
+grid_plot["gendrassa"] = (
+    grid_plot.geometry.intersects(gendrassa_geom)
+)
+
+grid_plot["yusuf_batil"] = (
+    grid_plot.geometry.intersects(yusuf_geom)
+)
+
+grid_plot["shared"] = (
+    grid_plot["gendrassa"]
+    & grid_plot["yusuf_batil"]
+)
+
+
+# Keep only relevant grids
+grid_pair = grid_plot.loc[
+    grid_plot["gendrassa"]
+    | grid_plot["yusuf_batil"]
+].copy()
+
+
+# -------------------------------------------------------------
+# Check the assignments
+# -------------------------------------------------------------
+print(
+    "Grids intersecting Gendrassa:",
+    grid_pair["gendrassa"].sum(),
+)
+
+print(
+    "Grids intersecting Yusuf Batil:",
+    grid_pair["yusuf_batil"].sum(),
+)
+
+print(
+    "Grids intersecting BOTH camps:",
+    grid_pair["shared"].sum(),
+)
+
+display(
+    grid_pair[
+        [
+            "_grid_index",
+            "NAME_3",
+            "gendrassa",
+            "yusuf_batil",
+            "shared",
+        ]
+    ]
+)
+
+
+distance_m = gendrassa_geom.distance(yusuf_geom)
+
+print(
+    f"Minimum distance between camp polygons: "
+    f"{distance_m:,.0f} m "
+    f"({distance_m / 1000:.2f} km)"
+)
+
+```
+
+
+```{python}
+fig, ax = plt.subplots(
+    figsize=(9, 9),
+    facecolor="white",
+)
+
+
+# -------------------------------------------------------------
+# All relevant prediction grids
+# -------------------------------------------------------------
+grid_pair.plot(
+    ax=ax,
+    facecolor="none",
+    edgecolor="#7A8693",
+    linewidth=1.2,
+)
+
+
+# -------------------------------------------------------------
+# Highlight grids intersecting BOTH camps
+# -------------------------------------------------------------
+grid_pair.loc[
+    grid_pair["shared"]
+].plot(
+    ax=ax,
+    facecolor="#F2E7B7",
+    edgecolor="#D17C00",
+    linewidth=2,
+    alpha=0.6,
+)
+
+
+# -------------------------------------------------------------
+# Camp polygons
+# -------------------------------------------------------------
+camp_pair.loc[
+    camp_pair["camp_name"] == "Gendrassa"
+].plot(
+    ax=ax,
+    facecolor="#0072BC",
+    edgecolor="white",
+    linewidth=1,
+    alpha=0.8,
+)
+
+camp_pair.loc[
+    camp_pair["camp_name"] == "Yusuf Batil"
+].plot(
+    ax=ax,
+    facecolor="#E56B6F",
+    edgecolor="white",
+    linewidth=1,
+    alpha=0.8,
+)
+
+
+# -------------------------------------------------------------
+# Camp labels
+# -------------------------------------------------------------
+for _, row in camp_pair.iterrows():
+
+    point = row.geometry.representative_point()
+
+    ax.text(
+        point.x,
+        point.y,
+        row["camp_name"],
+        fontsize=11,
+        fontweight="bold",
+        ha="center",
+        va="center",
+        color="black",
+    )
+
+
+# -------------------------------------------------------------
+# Grid IDs for inspection
+# -------------------------------------------------------------
+for _, row in grid_pair.iterrows():
+
+    point = row.geometry.centroid
+
+    ax.text(
+        point.x,
+        point.y,
+        str(row["_grid_index"]),
+        fontsize=9,
+        ha="center",
+        va="center",
+        color="#333333",
+    )
+
+
+ax.set_title(
+    "Prediction grids intersecting Gendrassa and Yusuf Batil",
+    fontsize=12,
+    fontweight="bold",
+)
+
+ax.set_axis_off()
+
+plt.tight_layout()
+plt.show()
+```

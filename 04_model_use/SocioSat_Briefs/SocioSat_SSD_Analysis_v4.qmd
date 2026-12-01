@@ -1,0 +1,1507 @@
+---
+title: "SocioSAT South Sudan — Country brief analysis workflow"
+title-block-banner: true
+format:
+  html:
+    theme: [cosmo, custom.scss]
+    page-layout: full
+    toc: false
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    embed-resources: false
+    fig-align: center
+    fig-responsive: true
+editor: source
+jupyter: python3
+author:
+  - name: Steven et al.
+    affiliation: UNHCR
+date-format: long
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# SocioSAT South Sudan analysis workflow - country brief
+
+This country brief builds directly on the broader [SocioSAT project](https://www.unhcr.org/what-we-do/data-and-publications/data-and-statistics/project-transfer-learning-socioeconomic-data), which develops satellite-based approaches for estimating socioeconomic conditions in displacement settings. For the underlying methodology and validation evidence, see the [Ndung’u et al. (2026) preprint](https://arxiv.org/abs/2609.15773). The brief extends this work by applying the approach to South Sudan and translating the modelled results into a concise, country-level operational view for UNHCR teams and partners. For a higher-level overview of the South Sudan results, see the [Data Spotlight: From Space to Settlement](https://dataviz.unhcr.org/product-gallery/2026/09/from-space-to-settlement/).
+
+
+
+```{python}
+
+# conda env list
+from utils import *
+
+pd.set_option("display.max_columns", 100)
+pd.set_option("display.width", 140)
+
+
+```
+
+
+## 1. Grid-level predictions - preview
+
+::: {.callout-note appearance="simple"}
+**Analysis scope.** The prediction file contains repeated grid-level estimates of the same socioeconomic index over time. These are modelled area-level estimates, not repeated observations of the same households.
+:::
+
+
+Each row is a prediction grid with: 
+
+    - A polygon geometry, 
+
+    - Annual SEI point estimates, 
+
+    - Lower and upper prediction bounds.
+
+```{python}
+pred = pd.read_csv(PREDICTIONS_FILE)
+
+years_detected = detect_years(pred.columns)
+print("Prediction years:", years_detected)
+
+required_prediction_columns = [
+    column
+    for year in years_detected
+    for column in (f"sei_{year}", f"pred_lower_{year}", f"pred_upper_{year}")
+]
+
+missing = [c for c in ["id_admin", "geometry", *required_prediction_columns] if c not in pred.columns]
+if missing:
+    raise ValueError(f"Missing required columns: {missing}")
+
+grid = gpd.GeoDataFrame(
+    pred.copy(),
+    geometry=pred["geometry"].map(wkt.loads),
+    crs="EPSG:4326",
+)
+
+grid[['NAME_1', 'NAME_2', 'NAME_3', 'geometry', 'pred_lower_2023', 'sei_2023', 'pred_upper_2023', 'pred_lower_2024','sei_2024', 'pred_upper_2024', 'pred_lower_2025', 'sei_2025', 'pred_upper_2025', 'pred_lower_2025', 'sei_2025', 'pred_upper_2025']].head()
+```
+
+```{python}
+#  Load Admin-2 boundaries and define the analytical footprint
+# Fix the Admin-2 names 
+# `Unknown_1 to Pariang`
+# `Rank to Renk`
+admin31 = gpd.read_file(ADMIN3_FILE1)
+# # for the new HDX shapefile have gid_3 as 1,2,3... to compelement the existing GID_3 values in the old shapefile
+# admin31['gid_3'] = range(1, len(admin31) + 1)
+
+# admin31 = admin31[
+#     ["gid_3", "adm1_name", "adm2_name", "adm3_name", "geometry"]
+# ].copy()
+# admin31.columns = ["GID_3", "NAME_1", "NAME_2", "NAME_3", "geometry"]
+
+
+# Name fixes from the HDX shapefile to the GADM shapefile
+GADM_NAME_FIXES = {
+    "Kajikaji": "Kajo-keji",
+    "Treikaka": "Terekeka",
+    "Akotous": "Ikotos",
+    "Toreit": "Torit",
+    "Magoy": "Magwi",
+    "Aeiud": "Ayod",
+    "Fenjak": "Fangak",
+    "Akoba": "Akobo",
+    "Bybor": "Pibor",
+    "Oeiryal": "Awerial",
+    "Mabein": "Maban",
+    "Baleit": "Baliet",
+    "Malut": "Melut",
+    "Mayot": "Maiwut",
+    "Raga": "Raja",
+    "Eiba": "Ibba",
+    "Mareidi": "Maridi",
+    "Tombura": "Tambura",
+    #other name fixes
+    "Kaboyta": "Kapoeta",
+    "Rumbeik": "Rumbek",
+    "Yerol": "Yirol",
+    "Gogiryal": "Gogrial",
+    "Mendry": "Mundri",
+    "Naser": "Nasir",
+}
+
+admin3 = gpd.read_file(ADMIN3_FILE)[
+    ["GID_3", "NAME_1", "NAME_2", "NAME_3", "geometry"]
+].copy()
+
+admin3["geometry"] = admin3.geometry.make_valid()
+
+# -------------------------------------------------------------
+# 1. Define coverage using ORIGINAL GADM names
+# -------------------------------------------------------------
+requested_lookup = {
+    normalise_admin_name(name)
+    for name in COVERED_ADMIN3_RAW
+}
+
+admin3["_admin3_key"] = (
+    admin3["NAME_3"]
+    .map(normalise_admin_name)
+)
+
+admin3["in_sample_coverage"] = (
+    admin3["_admin3_key"]
+    .isin(requested_lookup)
+)
+
+admin3["coverage_status"] = np.where(
+    admin3["in_sample_coverage"],
+    "RMS/FDS sample area",
+    "No RMS/FDS sample data",
+)
+
+admin3 = admin3.drop(
+    columns="_admin3_key"
+)
+
+# -------------------------------------------------------------
+# 2. Only NOW standardise the display names
+# -------------------------------------------------------------
+admin3["NAME_3"] = (
+    admin3["NAME_3"]
+    .replace(GADM_NAME_FIXES)
+    .replace(ADMIN_NAME_FIXES)
+)
+# admin3.loc[admin3["in_sample_coverage"], ["GID_3", "NAME_3"]].sort_values("NAME_3").head()
+
+# Load and filter UNHCR camp polygons
+
+camps = gpd.read_file(CAMPS_FILE)
+
+# Keep South Sudan sites only.
+camps = camps.loc[
+    camps["site_code"].astype(str).str.startswith("SSD", na=False),
+    ["name", "site_code", "geometry"],
+].copy()
+
+camps = camps.rename(columns={"name": "camp_name", "site_code": "camp_code"})
+camps = camps.loc[camps.geometry.notna() & ~camps.geometry.is_empty].copy()
+camps["geometry"] = camps.geometry.make_valid()
+camps = camps.to_crs("EPSG:4326")
+
+camp_name_fixes = {
+    "Pibor POC": "Pibor",
+    'Bentiu POC': 'Bentiu',
+    'Wau UNMISS  POC': 'Wau UNMISS',
+    'Bor POC': 'Bor',
+     }
+camps["camp_name"] = camps["camp_name"].replace(camp_name_fixes)
+
+
+
+#print(f"South Sudan camp polygons: {len(camps):,}")
+# camps[["camp_name", "camp_code"]].sort_values("camp_name")
+```
+
+
+## 2. Camp-intersecting grids and non-camp grids
+
+
+Two spatial operations are used:
+
+1.  The **centroid** of each prediction grid is assigned to one eligible Admin-2 polygon.
+2.  The **full grid polygon** is then tested against UNHCR camp polygons.
+
+This keeps Admin-2 assignment mutually exclusive while preserving the original camp-intersection definition.
+
+
+
+
+
+## 3. Grid-level standard errors
+
+::: {.callout-note appearance="simple"}
+**Uncertainty.** The standard errors below are recovered from the model prediction intervals. They represent model-prediction uncertainty only and do not capture all sources of uncertainty in the underlying survey, imagery, or spatial assignment.
+:::
+
+
+These standard errors are used only to propagate model-prediction uncertainty.
+
+
+## 4. Aggregate to Admin-level 3 - non camp strata
+
+::: {.callout-note appearance="simple"}
+**Aggregation choice.** Admin-2 estimates are simple, means of assigned prediction grids. The arithmetic mean is used because the SEI is a composite index, not a population-weighted quantity. The standard error of the mean is propagated from the grid-level standard errors.
+:::
+
+```{python}
+assigned_grid, grid_camp_hits = assign_grids_to_admin3_and_camps(grid, admin3, camps)
+
+for year in YEARS:
+    assigned_grid[f"se_{year}"] = prediction_se(assigned_grid, year)
+
+
+noncamp_rows = []
+
+for (gid, name1, name2, name3, ), group in assigned_grid.groupby(
+    ["GID_3", "NAME_1", "NAME_2", "NAME_3",], observed=True,):
+
+    values = aggregate_noncamp_prediction_group(
+        group,
+        years=YEARS,
+    )
+
+    # Skip Admin-2 units with no non-camp grids
+    if values["grid_count"] == 0:
+        continue
+
+    values.update(
+        {
+            "GID_3": gid,
+            "NAME_1": name1,
+            "NAME_2": name2,
+            "NAME_3": name3,
+        }
+    )
+
+    noncamp_rows.append(values)
+
+
+noncamp_admin3 = pd.DataFrame(
+    noncamp_rows
+)
+
+noncamp_admin3 = add_change_metrics(
+    noncamp_admin3,
+    ALL_PAIRS,
+)
+
+noncamp_admin3[
+    [
+        "NAME_3",
+        "grid_count",
+        "sei_2023",
+        "sei_2024",
+        "sei_2025",
+        "change_2023_2024",
+        "change_2024_2025",
+        "change_2023_2025",
+    ]
+].sort_values(
+    "change_2023_2025"
+).head()
+
+```
+
+## 5. Aggregate to camp-intersecting strata
+
+```{python}
+
+camp_grid = grid_camp_hits.merge(
+    assigned_grid.drop(
+        columns=[
+            "geometry",
+            "camp_names",
+            "area_type",
+        ],
+        errors="ignore",
+    ),
+    on=[
+        "_grid_index",
+        "GID_3",
+        "NAME_1",
+        "NAME_2",
+        "NAME_3",
+    ],
+    how="left",
+    validate="many_to_one",
+)
+
+
+
+camp_rows = []
+
+for camp_name, group in camp_grid.groupby(
+    "camp_name",
+    observed=True,
+):
+    values = aggregate_camp_prediction_group(
+        group,
+        camp_name=camp_name,
+        years=YEARS,
+    )
+
+    camp_rows.append(values)
+
+
+camp_summary = pd.DataFrame(camp_rows)
+
+
+# Add absolute SEI-point changes only
+camp_summary = add_camp_absolute_changes(
+    camp_summary,
+    ALL_PAIRS,
+)
+
+
+# Rank by cumulative 2023–2025 change
+camp_summary = (
+    camp_summary
+    .sort_values("change_2023_2025")
+    .reset_index(drop=True)
+)
+
+
+camp_summary[
+    [
+        "camp_name",
+        "NAME_3",
+        "grid_count",
+        "sei_2023",
+        "sei_2024",
+        "sei_2025",
+        "change_2023_2024",
+        "change_2024_2025",
+        "change_2023_2025",
+    ]
+]
+```
+
+
+
+
+
+
+```{python}
+
+# The source data contain prediction intervals. 
+#  For a 95% interval:
+
+# $$ SE_i =\frac{Upper_i - Lower_i}{2z\_{0.975}} $$
+
+# For an Admin-2 with (n) grids:
+
+# $$ \bar{SEI}\_{a,t} = \frac{1}{n}\sum*i SEI*{i,t} $$
+
+# The standard error of the mean is propagated as:
+
+# $$ SE(\bar{SEI}_{a,t}) = \frac{\sqrt{\sum_i SE_i^2}}{n} $$
+
+
+# This assumes independent grid-level prediction errors.
+
+# for year in YEARS:
+#     assigned_grid[f"se_{year}"] = prediction_se(assigned_grid, year)
+
+
+admin3_rows = []
+for gid, group in assigned_grid.groupby("GID_3", observed=True):
+    values = aggregate_prediction_group(group)
+    values["GID_3"] = gid
+    values["NAME_1"] = group["NAME_1"].iloc[0]
+    values["NAME_2"] = group["NAME_2"].iloc[0]
+    values["NAME_3"] = group["NAME_3"].iloc[0]
+    admin3_rows.append(values)
+
+admin3_aggregated = pd.DataFrame(admin3_rows)
+
+admin3_summary = admin3.merge(
+    admin3_aggregated.drop(columns=["NAME_1", "NAME_2", "NAME_3"]),
+    on="GID_3",
+    how="left",
+)
+
+admin3_summary["grid_count"] = admin3_summary["grid_count"].fillna(0).astype(int)
+admin3_summary["camp_grid_count"] = admin3_summary["camp_grid_count"].fillna(0).astype(int)
+admin3_summary["noncamp_grid_count"] = admin3_summary["noncamp_grid_count"].fillna(0).astype(int)
+admin3_summary["camp_names"] = admin3_summary["camp_names"].fillna("")
+admin3_summary["has_grid_data"] = (
+    admin3_summary["in_sample_coverage"] & (admin3_summary["grid_count"] > 0)
+)
+
+
+
+# admin3_summary[admin3_summary['in_sample_coverage']][['NAME_1', 'NAME_2', 'NAME_3', 'geometry', 'in_sample_coverage', 'coverage_status', 'grid_count', 'camp_grid_count', 'noncamp_grid_count', 'camp_names', 'sei_2023', 'se_2023',  'sei_2024', 'se_2024', 'sei_2025', 'se_2025',  'sei_2026', 'se_2026', 'has_grid_data']].head()
+```
+
+
+
+
+## 5. Absolute and percentage change with propagated uncertainty
+
+::: {.callout-note appearance="simple"}
+**Reading change.** Absolute SEI-point change is the primary quantity for ranking locations. Percentage change is retained as a relative-to-baseline descriptor of the composite index; it should not be interpreted as an equivalent percentage change in income, consumption, or poverty.
+:::
+
+
+-   **Absolute change:** $(SEI\_{end} - SEI\_{start})$
+
+
+
+## 6. Camp-intersecting and non-camp Admin-2 strata
+
+::: {.callout-note appearance="simple"}
+**Camp/non-camp comparison.** These are spatial strata, not formal population categories. Camp-intersecting results should be interpreted cautiously because several Admin-2 units contain only one or a few camp-intersecting grids.
+:::
+
+
+Within each Admin-2, grids are aggregated separately for: - camp-intersecting areas; - non-camp areas.
+
+This is the table used for the ranking plots.
+
+```{python}
+admin3_summary = add_change_metrics(
+    admin3_summary,
+    ALL_PAIRS,
+    valid_mask=admin3_summary["has_grid_data"],
+)
+
+# Grid-level change metrics use the recovered grid-level SEs.
+assigned_grid = add_change_metrics(
+    assigned_grid,
+    ALL_PAIRS,
+)
+
+admin3_summary.loc[
+    admin3_summary["has_grid_data"],
+    ["NAME_3", "change_2023_2025"]
+].sort_values("change_2023_2025").head()
+```
+
+## 7. Key analytical summaries
+
+::: {.callout-tip appearance="simple"}
+**What to look for.** The summaries distinguish three operationally useful signals: broad change across the analytical footprint, locations with persistent decline, and places moving differently from the latest overall trend.
+:::
+
+
+```{python}
+# covered = admin3_summary.loc[admin3_summary["has_grid_data"]].copy()
+
+# summary_rows = []
+# for start, end in ANNUAL_PAIRS + [CUMULATIVE_PAIR]:
+#     suffix = pair_name(start, end)
+#     summary_rows.append({
+#         "period": f"{start}–{end}",
+#         "median_absolute_change": covered[f"change_{suffix}"].median(),
+#         "median_percentage_change": covered[f"pct_change_{suffix}"].median(),
+#         "admin3_declining": int((covered[f"change_{suffix}"] < 0).sum()),
+#         "admin3_improving": int((covered[f"change_{suffix}"] > 0).sum()),
+#     })
+
+# period_summary = pd.DataFrame(summary_rows)
+# period_summary
+```
+
+```{python}
+# # Persistence and latest-period signals
+# annual_declines = pd.concat(
+#     [
+#         covered[f"change_{start}_{end}"].lt(0)
+#         for start, end in ANNUAL_PAIRS
+#     ],
+#     axis=1,
+# )
+
+# persistent_decline = annual_declines.all(axis=1)
+
+# print(f"Covered Admin-2 units: {len(covered)}")
+# print(f"Declined in every annual interval: {int(persistent_decline.sum())}")
+# print(
+#     "Improved in 2025–2026:",
+#     int((covered["change_2025_2026"] > 0).sum()),
+# )
+# print(
+#     "Still below 2023 in 2026:",
+#     int((covered["change_2023_2026"] < 0).sum()),
+# )
+```
+
+```{python}
+# # Top cumulative absolute declines by Admin-2 (overall)
+# top_admin3_absolute = (
+#     covered[
+#         ["NAME_3", "grid_count", "sei_2023", "sei_2026",
+#          "change_2023_2026", "pct_change_2023_2026"]
+#     ]
+#     .sort_values("change_2023_2026")
+#     .head()
+# )
+
+# top_admin3_absolute
+```
+
+```{python}
+# # Top cumulative absolute declines by spatial stratum
+# camp_rank = (
+#     stratum_admin3.loc[stratum_admin3["camp_intersect"]]
+#     .sort_values("change_2023_2026")
+#     .head()
+# )
+
+# noncamp_rank = (
+#     stratum_admin3.loc[~stratum_admin3["camp_intersect"]]
+#     .sort_values("change_2023_2026")
+#     .head()
+# )
+
+# print("Camp-intersecting")
+# display(camp_rank[["NAME_3", "grid_count", "change_2023_2026", "pct_change_2023_2026"]])
+
+# print("Non-camp")
+# display(noncamp_rank[["NAME_3", "grid_count", "change_2023_2026", "pct_change_2023_2026"]])
+```
+
+## 8. Change maps
+
+::: {.callout-note appearance="simple"}
+**Map interpretation.** The maps show change only for FDS/RMS-covered Admin-2 areas. Hatched areas are outside the analytical footprint and should not be interpreted as having stable or missing socioeconomic conditions.
+:::
+
+
+
+
+
+
+
+```{python}
+MAP_PAIRS = [
+    (2023, 2024),
+    (2024, 2025),
+    (2023, 2025),
+]
+
+fig, individual_figs = plot_change_maps_absolute(
+    admin3_summary,
+    pairs=MAP_PAIRS,
+    output_dir="figures/change_maps",
+    combined_name="admin2_change_maps_panel",
+)
+
+plt.show()
+```
+
+
+## 9. Absolute-change rankings
+
+::: {.callout-tip appearance="simple"}
+**Ranking interpretation.** Locations are ordered by cumulative SEI-point loss from 2023 to 2025. The bars therefore answer a different question from percentage-change rankings: which areas lost the most index points in absolute terms?
+:::
+
+
+```{python}
+
+fig = plot_absolute_rankings(
+    camp_summary,
+    noncamp_admin3,
+    top_n=10,
+    start_year=2023,
+    end_year=2025,
+)
+
+save_figure(
+    fig,
+    "absolute_decline_rankings_2023_2025",
+)
+
+plt.show()
+```
+
+```{python}
+# # filter admin 3 with camps present
+# admin_level3_with_camps = camp_summary.NAME_3.value_counts().reset_index().NAME_3
+
+# noncamp_admin3.query("NAME_3 in @admin_level3_with_camps").sort_values("change_2023_2025").head(10)
+
+
+# -------------------------------------------------------------
+# 1. Get unique camp-intersecting grids by Admin-2
+# -------------------------------------------------------------
+camp_admin3_grids = (
+    grid_camp_hits[
+        [
+            "_grid_index",
+            "GID_3",
+            "NAME_1",
+            "NAME_2",
+            "NAME_3",
+            "camp_name",
+        ]
+    ]
+    .copy()
+)
+
+
+# -------------------------------------------------------------
+# 2. List camps present in each Admin-2
+# -------------------------------------------------------------
+camp_names_by_admin3 = (
+    camp_admin3_grids
+    .groupby("NAME_3")["camp_name"]
+    .agg(
+        lambda x: "; ".join(
+            sorted(set(x.dropna().astype(str)))
+        )
+    )
+    .rename("camp_names")
+)
+
+
+# -------------------------------------------------------------
+# 3. Remove duplicate grid assignments
+#
+# A grid intersecting two camps in the same Admin-2 should only
+# contribute once to the Admin-2 mean.
+# -------------------------------------------------------------
+camp_admin3_grids = (
+    camp_admin3_grids
+    .drop_duplicates(
+        subset=[
+            "_grid_index",
+            "NAME_3",
+        ]
+    )
+)
+
+# Now merge the SEI values from assigned_grid:
+
+prediction_cols = [
+    "_grid_index",
+    *[
+        f"sei_{year}"
+        for year in YEARS
+    ],
+]
+
+
+camp_admin3_grids = (
+    camp_admin3_grids
+    .merge(
+        assigned_grid[
+            prediction_cols
+        ],
+        on="_grid_index",
+        how="left",
+        validate="many_to_one",
+    )
+)
+
+# Then aggregate the unique camp-intersecting grids to Admin-2:
+camp_admin3_rows = []
+
+for (
+    gid,
+    name1,
+    name2,
+    name3,
+), group in camp_admin3_grids.groupby(
+    [
+        "GID_3",
+        "NAME_1",
+        "NAME_2",
+        "NAME_3",
+    ],
+    observed=True,
+):
+
+    result = {
+        "GID_3": gid,
+        "NAME_1": name1,
+        "NAME_2": name2,
+        "NAME_3": name3,
+
+        # Unique prediction grids contributing
+        "grid_count": int(
+            group["_grid_index"].nunique()
+        ),
+
+        # Number of camps in this Admin-2
+        "camp_count": int(
+            grid_camp_hits.loc[
+                grid_camp_hits["NAME_3"] == name3,
+                "camp_name",
+            ].nunique()
+        ),
+
+        "camp_names": (
+            camp_names_by_admin3
+            .get(name3, "")
+        ),
+    }
+
+    # ---------------------------------------------------------
+    # Annual mean SEI across unique camp-intersecting grids
+    # ---------------------------------------------------------
+    for year in YEARS:
+
+        values = pd.to_numeric(
+            group[f"sei_{year}"],
+            errors="coerce",
+        ).dropna()
+
+        result[f"sei_{year}"] = (
+            float(values.mean())
+            if len(values) > 0
+            else np.nan
+        )
+
+    camp_admin3_rows.append(
+        result
+    )
+
+
+camp_admin3 = pd.DataFrame(
+    camp_admin3_rows
+)
+# Then add the absolute changes:
+camp_admin3 = add_camp_absolute_changes(
+    camp_admin3,
+    ALL_PAIRS,
+)
+
+fig = plot_absolute_rankings_v2(
+    camp_admin3,
+    noncamp_admin3,
+    top_n=10,
+    start_year=2023,
+    end_year=2025,
+)
+
+save_figure(
+    fig,
+    "camp_vs_noncamp_admin3_2023_2025",
+)
+
+plt.show()
+```
+
+
+```{python}
+
+fig, admin3_comparison = plot_admin3_grouped_changes(
+    camp_admin3,
+    noncamp_admin3,
+    top_n=10,
+    start_year=2023,
+    end_year=2025,
+)
+
+save_figure(
+    fig,
+    "camp_vs_noncamp_grouped_admin3_2023_2025",
+)
+
+plt.show()
+
+```
+
+
+## 10. Camp-intersecting vs non-camp annual trajectory
+
+::: {.callout-note appearance="simple"}
+**Trajectory view.** The bars compare average modelled conditions across the two spatial strata. They are useful for showing direction and relative separation over time, but should not be read as direct household-level panel trajectories.
+:::
+
+
+```{python}
+
+################################
+# Bar plot
+################################
+
+fig = plot_sei_camp_noncamp_bars(
+    assigned_grid,
+    years=[2023, 2024, 2025],
+)
+
+save_figure(
+    fig,
+    "camp_noncamp_mean_sei_2023_2025",
+)
+
+plt.show()
+
+```
+
+
+## 11. Distribution of modelled socioeconomic conditions
+
+::: {.callout-tip appearance="simple"}
+**Distribution view.** A leftward shift in the density indicates that a larger share of mapped grids is concentrated at lower SEI values. This complements the mean trajectory by showing whether change is broad-based or driven by a smaller part of the distribution.
+:::
+
+
+The density curves provide a direct view of how the **full grid-level SEI distribution** shifts over time.
+
+All years use the same x-axis range.
+
+```{python}
+#assigned_grid1 = assigned_grid.drop(columns=['pred_lower_2025', 'sei_2025', 'pred_upper_2025'])
+
+fig = plot_sei_density(assigned_grid, years=[2023, 2024, 2025], title="Distribution of modelled socioeconomic conditions, 2023–2025")
+save_figure(fig, "sei_density_2023_2025")
+plt.show()
+```
+
+
+```{python}
+# %%
+assigned_grid[['sei_2024','sei_2023','sei_2025']].describe().iloc[1:3].T.rename(columns={'mean':'Mean','std':'Std. Dev.'})
+```
+
+
+
+```{python}
+# admin3_export_columns = [
+#     "GID_3", "NAME_1", "NAME_2", "NAME_3",
+#     "in_sample_coverage", "has_grid_data",
+#     "grid_count", "camp_grid_count", "noncamp_grid_count",
+#     "sei_2023", "sei_2024", "sei_2025", "sei_2026",
+#     "change_2023_2024", "change_2024_2025", "change_2025_2026",
+#     "change_2023_2026",
+#     "pct_change_2023_2024", "pct_change_2024_2025",
+#     "pct_change_2025_2026", "pct_change_2023_2026",
+# ]
+
+# admin3_summary.drop(columns="geometry").to_csv(
+#     TABLE_DIR / "admin3_summary.csv",
+#     index=False,
+# )
+
+# stratum_admin3.to_csv(
+#     TABLE_DIR / "admin3_camp_noncamp_summary.csv",
+#     index=False,
+# )
+
+# assigned_grid.drop(columns="geometry").to_csv(
+#     TABLE_DIR / "grid_change_analysis.csv",
+#     index=False,
+# )
+
+# period_summary.to_csv(
+#     TABLE_DIR / "period_summary.csv",
+#     index=False,
+# )
+
+
+```
+
+
+```{python}
+
+# -------------------------------------------------------------
+# Camps to inspect
+# -------------------------------------------------------------
+camp_pair_names = [
+    "Gendrassa",
+    "Yusuf Batil",
+]
+
+# Work in projected CRS
+camp_pair = (
+    camps.loc[
+        camps["camp_name"].isin(camp_pair_names)
+    ]
+    .to_crs(ASSIGNMENT_CRS)
+    .copy()
+)
+
+grid_plot = (
+    assigned_grid
+    .to_crs(ASSIGNMENT_CRS)
+    .copy()
+)
+
+
+# -------------------------------------------------------------
+# Get each camp geometry
+# -------------------------------------------------------------
+gendrassa_geom = (
+    camp_pair.loc[
+        camp_pair["camp_name"] == "Gendrassa",
+        "geometry",
+    ]
+    .union_all()
+)
+
+yusuf_geom = (
+    camp_pair.loc[
+        camp_pair["camp_name"] == "Yusuf Batil",
+        "geometry",
+    ]
+    .union_all()
+)
+
+
+# -------------------------------------------------------------
+# Identify grids intersecting each camp
+# -------------------------------------------------------------
+grid_plot["gendrassa"] = (
+    grid_plot.geometry.intersects(gendrassa_geom)
+)
+
+grid_plot["yusuf_batil"] = (
+    grid_plot.geometry.intersects(yusuf_geom)
+)
+
+grid_plot["shared"] = (
+    grid_plot["gendrassa"]
+    & grid_plot["yusuf_batil"]
+)
+
+
+# Keep only relevant grids
+grid_pair = grid_plot.loc[
+    grid_plot["gendrassa"]
+    | grid_plot["yusuf_batil"]
+].copy()
+
+
+# -------------------------------------------------------------
+# Check the assignments
+# -------------------------------------------------------------
+# print(
+#     "Grids intersecting Gendrassa:",
+#     grid_pair["gendrassa"].sum(),
+# )
+
+# print(
+#     "Grids intersecting Yusuf Batil:",
+#     grid_pair["yusuf_batil"].sum(),
+# )
+
+# print(
+#     "Grids intersecting BOTH camps:",
+#     grid_pair["shared"].sum(),
+# )
+
+display(
+    grid_pair[
+        [
+            "_grid_index",
+            "NAME_3",
+            "gendrassa",
+            "yusuf_batil",
+            "shared",
+        ]
+    ]
+)
+
+
+distance_m = gendrassa_geom.distance(yusuf_geom)
+
+print(
+    f"Minimum distance between camp polygons: "
+    f"{distance_m:,.0f} m "
+    f"({distance_m / 1000:.2f} km)"
+)
+
+```
+
+Some Refugee/IDPs camps are often located in close proximity to one another, and the prediction grids are relatively large. This means that some grids may intersect multiple camps, which can complicate the interpretation of aggregated results. The following table shows which Admin-2 units contain grids that intersect both Gendrassa and Yusuf Batil.
+
+NB: PoC/POC stands for Protection of Civilians 
+
+```{python}
+
+# df = (
+#     assigned_grid.camp_names.value_counts()
+#     .to_frame()
+#     .iloc[1:]  # Drops the first row (index 0)
+#     .reset_index()  # Converts the index (camp names) into a proper column
+# )
+
+# # Renaming the columns to 'camp names' and 'Count'
+# df.columns = ["camp names", "Count"]
+# df
+camp_admin3_crosstab = pd.crosstab(
+    assigned_grid.loc[
+        assigned_grid["camp_names"].ne(""),
+        "NAME_3",
+    ],
+    assigned_grid.loc[
+        assigned_grid["camp_names"].ne(""),
+        "camp_names",
+    ],
+)
+
+camp_admin3_table = (
+    camp_admin3_crosstab
+    .gt(0)
+    .apply(
+        lambda row: "; ".join(
+            row.index[row]
+        ),
+        axis=1,
+    )
+    .reset_index(name="camp_names")
+)
+
+camp_admin3_table
+```
+
+
+
+```{python}
+fig, ax = plt.subplots(
+    figsize=(7, 7),
+    facecolor="white",
+)
+
+
+# -------------------------------------------------------------
+# All relevant prediction grids
+# -------------------------------------------------------------
+grid_pair.plot(
+    ax=ax,
+    facecolor="none",
+    edgecolor="#7A8693",
+    linewidth=1.2,
+)
+
+
+# -------------------------------------------------------------
+# Highlight grids intersecting BOTH camps
+# -------------------------------------------------------------
+grid_pair.loc[
+    grid_pair["shared"]
+].plot(
+    ax=ax,
+    facecolor="#F2E7B7",
+    edgecolor="#D17C00",
+    linewidth=2,
+    alpha=0.6,
+)
+
+
+# -------------------------------------------------------------
+# Camp polygons
+# -------------------------------------------------------------
+camp_pair.loc[
+    camp_pair["camp_name"] == "Gendrassa"
+].plot(
+    ax=ax,
+    facecolor="#0072BC",
+    edgecolor="white",
+    linewidth=1,
+    alpha=0.8,
+)
+
+camp_pair.loc[
+    camp_pair["camp_name"] == "Yusuf Batil"
+].plot(
+    ax=ax,
+    facecolor="#E56B6F",
+    edgecolor="white",
+    linewidth=1,
+    alpha=0.8,
+)
+
+
+# -------------------------------------------------------------
+# Camp labels
+# -------------------------------------------------------------
+for _, row in camp_pair.iterrows():
+
+    point = row.geometry.representative_point()
+
+    ax.text(
+        point.x,
+        point.y,
+        row["camp_name"],
+        fontsize=11,
+        fontweight="bold",
+        ha="center",
+        va="center",
+        color="black",
+    )
+
+
+# -------------------------------------------------------------
+# Grid IDs for inspection
+# -------------------------------------------------------------
+# for _, row in grid_pair.iterrows():
+
+#     point = row.geometry.centroid
+
+#     ax.text(
+#         point.x,
+#         point.y,
+#         str(row["_grid_index"]),
+#         fontsize=9,
+#         ha="center",
+#         va="center",
+#         color="#333333",
+#     )
+
+
+ax.set_title(
+    "Prediction grids intersecting Gendrassa and Yusuf Batil",
+    fontsize=12,
+    fontweight="bold",
+)
+
+ax.set_axis_off()
+
+plt.tight_layout()
+plt.show()
+```
+
+
+
+```{python}
+# fig, camp_map = plot_camps_from_summary(
+#     camp_summary,
+#     camps,
+#     admin3=admin3,
+#     change_col="change_2023_2025",
+#     figsize=(11, 10),
+# )
+
+# save_figure(
+#     fig,
+#     "camp_locations_change_2023_2025",
+# )
+
+# plt.show()
+```
+
+```{python}
+
+
+print(
+    f"Camp-intersecting grids: "
+    f"{assigned_grid['camp_intersect'].sum():,}"
+)
+
+print(
+    f"Non-camp grids: "
+    f"{(~assigned_grid['camp_intersect']).sum():,}"
+)
+
+assert (
+    assigned_grid["_grid_index"].is_unique
+), "assigned_grid should contain one row per grid"
+
+assert (
+    assigned_grid["camp_intersect"].sum()
+    + (~assigned_grid["camp_intersect"]).sum()
+    == len(assigned_grid)
+)
+
+# display(
+#     admin3.loc[
+#         admin3["in_sample_coverage"],
+#         ["GID_3", "NAME_3"]
+#     ]
+#     .sort_values("NAME_3")
+# )
+
+```
+
+
+States covered by FDS 2023 survey
+
+```{python}
+fds = pd.read_csv('../../transfer_learning/00_socio_economic_index/unhcr_ssd_cmr_zmb_data/aligned_data_wealth_index/main_fds_with_wealth_index.csv')
+
+
+# Create points
+fds_gdf = gpd.GeoDataFrame(
+    fds,
+    geometry=gpd.points_from_xy(fds["lon"], fds["lat"]),
+    crs="EPSG:4326",
+)
+
+# Match CRS
+fds_gdf = fds_gdf.to_crs(admin31.crs)
+
+# Spatial join points to admin3
+fds_admin3 = gpd.sjoin(
+    fds_gdf,
+    admin31[["adm1_name", "adm2_name", "adm3_name", "geometry"]],
+    how="inner",
+    predicate="within",
+)
+
+# Keep only admin3 polygons containing FDS points
+admin3_with_data = admin31[
+    admin31["adm3_name"].isin(fds_admin3["adm3_name"])
+].copy()
+
+states_with_data = sorted(fds_admin3["adm1_name"].dropna().unique())
+print(states_with_data)
+```
+
+
+```{python}
+
+fig, ax = plt.subplots(
+    figsize=(10, 10),
+    facecolor="white",
+)
+
+# States containing FDS points
+states_with_data_gdf = (
+    admin31[
+        admin31["adm1_name"].isin(states_with_data)
+    ]
+    .dissolve(by="adm1_name")
+    .reset_index()
+)
+
+# Plot states
+states_with_data_gdf.plot(
+    ax=ax,
+    facecolor="#E8F1F8",
+    edgecolor="#555555",
+    linewidth=1.0,
+)
+
+# Overlay FDS points
+fds_admin3.plot(
+    ax=ax,
+    color="#0072BC",
+    markersize=12,
+    alpha=0.7,
+)
+
+# Optional state labels
+for _, row in states_with_data_gdf.iterrows():
+    p = row.geometry.representative_point()
+
+    ax.text(
+        p.x,
+        p.y,
+        row["adm1_name"],
+        ha="center",
+        va="center",
+        fontsize=9,
+        fontweight="bold",
+    )
+
+ax.set_title(
+    "FDS survey locations by state",
+    loc="left",
+    fontsize=13,
+    fontweight="bold",
+)
+
+ax.set_axis_off()
+
+fig.tight_layout()
+plt.show()
+
+```
+
+
+
+
+```{python}
+
+
+# ---------------------------------------------------------
+# 1. Build unique Admin-2 polygons from both datasets
+# ---------------------------------------------------------
+
+admin2_a = (
+    admin3[
+        ["NAME_1", "NAME_2", "geometry"]
+    ]
+    .dissolve(
+        by=["NAME_1", "NAME_2"],
+        as_index=False,
+    )
+    .rename(
+        columns={
+            "NAME_1": "state_admin3",
+            "NAME_2": "admin2_admin3",
+        }
+    )
+)
+
+admin2_b = (
+    admin31[
+        ["adm1_name", "adm2_name", "geometry"]
+    ]
+    .dissolve(
+        by=["adm1_name", "adm2_name"],
+        as_index=False,
+    )
+    .rename(
+        columns={
+            "adm1_name": "state_admin31",
+            "adm2_name": "admin2_admin31",
+        }
+    )
+)
+
+# Match CRS
+admin2_b = admin2_b.to_crs(admin2_a.crs)
+
+
+# ---------------------------------------------------------
+# 2. Spatially match Admin-2 polygons
+# ---------------------------------------------------------
+
+admin2_a_points = admin2_a.copy()
+
+admin2_a_points["geometry"] = (
+    admin2_a_points.geometry.centroid
+)
+
+admin2_match = gpd.sjoin(
+    admin2_a_points,
+    admin2_b[
+        [
+            "state_admin31",
+            "admin2_admin31",
+            "geometry",
+        ]
+    ],
+    how="left",
+    predicate="within",
+)
+
+admin2_name_map = (
+    admin2_match[
+        [
+            "state_admin3",
+            "admin2_admin3",
+            "state_admin31",
+            "admin2_admin31",
+        ]
+    ]
+    .drop_duplicates()
+    .sort_values(
+        ["state_admin3", "admin2_admin3"]
+    )
+    .reset_index(drop=True)
+)
+
+display(admin2_name_map)
+```
+
+
+```{python}
+
+# ---------------------------------------------------------
+# 1. Unmatched admin3 polygons
+# ---------------------------------------------------------
+unmatched_names = [
+    'Juba', 'Kajo-keji', 'Yei', 'Terekeka', 'Ikotos', 'Torit',
+    'Kapoeta', 'Magwi', 'Shokodam', 'Kongur', 'Ayod', 'Bor', 'Fangak',
+    'Akobo', 'Bashola', 'Pibor', 'Wat', 'Awerial', 'Rumbek', 'Shaweit',
+    'Yirol', 'Odeth', 'Aweil', 'Rurali', 'Wanjak', 'El Leiri',
+    'El Meidom', 'Pariang', 'Bentiu', 'Maban', 'Renk', 'Baliet',
+    'Kodok', 'Melut', 'Maiwut', 'Nasir', 'Malakal', 'Gogrial',
+    'Unknown_2', 'Teite', 'Warab', 'Raja', 'Wau', 'Ibba', 'Maridi',
+    'Mundri', 'Ezura', 'Tambura', 'Yambio'
+]
+
+admin3_unmatched = (
+    admin3.loc[
+        admin3["NAME_3"].isin(unmatched_names)
+    ]
+    .copy()
+)
+
+# Match CRS
+admin31_plot = admin31.to_crs(admin3_unmatched.crs)
+
+# ---------------------------------------------------------
+# 2. Use the unmatched admin3 extent for both panels
+# ---------------------------------------------------------
+xmin, ymin, xmax, ymax = admin3_unmatched.total_bounds
+
+pad_x = (xmax - xmin) * 0.03
+pad_y = (ymax - ymin) * 0.03
+
+# ---------------------------------------------------------
+# 3. Side-by-side maps
+# ---------------------------------------------------------
+fig, axes = plt.subplots(
+    1,
+    2,
+    figsize=(18, 12),
+    facecolor="white",
+)
+
+# -------------------------
+# Left: admin3
+# -------------------------
+admin3_unmatched.plot(
+    ax=axes[0],
+    facecolor="#D9EAF7",
+    edgecolor="#333333",
+    linewidth=0.8,
+)
+
+for _, row in admin3_unmatched.iterrows():
+    p = row.geometry.representative_point()
+
+    axes[0].text(
+        p.x,
+        p.y,
+        row["NAME_3"],
+        fontsize=7,
+        ha="center",
+        va="center",
+    )
+
+axes[0].set_title(
+    "GADM - admin-2",
+    loc="left",
+    fontsize=13,
+    fontweight="bold",
+)
+
+axes[0].set_xlim(xmin - pad_x, xmax + pad_x)
+axes[0].set_ylim(ymin - pad_y, ymax + pad_y)
+axes[0].set_axis_off()
+
+# -------------------------
+# Right: admin31
+# -------------------------
+
+admin31_plot = (
+    admin31
+    .to_crs(admin3_unmatched.crs)
+    [["adm2_name", "geometry"]]
+    .dissolve(
+        by="adm2_name",
+        as_index=False,
+    )
+)
+
+admin31_plot.plot(
+    ax=axes[1],
+    facecolor="#F4E4C1",
+    edgecolor="#333333",
+    linewidth=0.8,
+)
+
+for _, row in admin31_plot.iterrows():
+    p = row.geometry.representative_point()
+
+    
+    axes[1].text(
+        p.x,
+        p.y,
+        row["adm2_name"],
+        fontsize=7,
+        ha="center",
+        va="center",
+    )
+
+axes[1].set_title(
+    "HDX - admin-2",
+    loc="left",
+    fontsize=13,
+    fontweight="bold",
+)
+
+axes[1].set_xlim(xmin - pad_x, xmax + pad_x)
+axes[1].set_ylim(ymin - pad_y, ymax + pad_y)
+axes[1].set_axis_off()
+
+fig.tight_layout()
+plt.show()
+
+```
